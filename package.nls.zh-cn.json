@@ -1,0 +1,12 @@
+{
+  "displayName": "Source Insight Panels",
+  "description": "在 VS Code 底部面板提供 Source Insight 风格的 Context Window 与 1~2 级 Relation Graph（面向 C/C++）",
+  "viewsContainers.sourceInsightPanels.title": "Source Insight",
+  "views.sourceInsightPanels.view.name": "Context & Relation",
+  "commands.open.title": "打开/聚焦面板",
+  "commands.rebuildIndex.title": "重建符号索引",
+  "commands.toggleBottomFullWidth.title": "切换底部满宽显示",
+  "config.autoOpen.description": "启动 VS Code 并打开工作区时，自动打开并展示 Source Insight 底部面板。",
+  "config.preIndex.description": "在后台提前构建轻量 C/C++ 工作区符号索引，使 Context 和 Relation 切换几乎零延迟响应。",
+  "config.fontSize.description": "Context Window 与 Relation Window 的默认字体大小（像素，范围 10-26）。"
+}

@@ -1,0 +1,12 @@
+{
+  "displayName": "Source Insight Panels",
+  "description": "Source Insight-style Context Window and 1-2 level Relation Graph in the VS Code bottom panel for C/C++",
+  "viewsContainers.sourceInsightPanels.title": "Source Insight",
+  "views.sourceInsightPanels.view.name": "Context & Relation",
+  "commands.open.title": "Focus Panels",
+  "commands.rebuildIndex.title": "Rebuild Symbol Index",
+  "commands.toggleBottomFullWidth.title": "Toggle Full-Width Bottom Panel",
+  "config.autoOpen.description": "Automatically open the Source Insight panel container on startup when opening a workspace.",
+  "config.preIndex.description": "Pre-build a lightweight local C/C++ workspace symbol index in the background so Context and Relation respond immediately.",
+  "config.fontSize.description": "Default font size (px) inside the Context Window and Relation Window (10-26)."
+}

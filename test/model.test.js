@@ -1,0 +1,957 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { createModel, createQueryRunner, locationOf, isSelectedSymbol, computeBlockCommentState } = require('../src/model');
+const { createRefresh } = require('../src/refresh');
+const { caretRequest, clampFontSize, createAutoOpener, createProvider, detectLocale } = require('../src/extension');
+const { createWorkspaceIndexer, parseSource } = require('../src/indexer');
+
+function uri(path, scheme = 'file') { return { scheme, path, toString: () => scheme + ':' + path }; }
+const pos = (line, character = 0) => ({ line, character });
+const range = (line, character = 0, end = line, endChar = character + 12) =>
+  ({ start: pos(line, character), end: pos(end, endChar) });
+const location = (source, line, ch) => ({ uri: source, range: range(line, ch) });
+const hierarchy = (source, line, name, kind = 11) => ({ uri: source, kind, range: range(line, 0, line + 3, 1),
+  selectionRange: range(line, 3), name, _providerSession: Symbol.for(name) });
+const a = uri('/root/a.c');
+const b = uri('/root/include/api.h');
+const c = uri('/root/core.cpp');
+const request = (uri, symbol = 'tick', languageId = 'cpp') => ({ key: uri.toString() + symbol,
+  symbol, uri, position: pos(3, 9), languageId });
+const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(predicate, description) {
+  const stop = Date.now() + 2000;
+  while (!predicate()) { if (Date.now() > stop) assert.fail(description); await tick(5); }
+}
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+function host(replies = {}, documents = [], fs = {}) {
+  const calls = [];
+  return {
+    calls,
+    SymbolKind: { Class: 4, Method: 5, Field: 7, Constructor: 8, Interface: 10, Function: 11, Variable: 12, Struct: 22, Operator: 24 },
+    commands: { async executeCommand(command, ...args) {
+      calls.push([command, ...args]);
+      if (!(command in replies)) return [];
+      return typeof replies[command] === 'function' ? replies[command](...args) : replies[command];
+    } },
+    workspace: {
+      asRelativePath: u => u.path,
+      textDocuments: documents,
+      fs: { stat: async () => ({ size: 120 }), ...fs },
+      openTextDocument: async uri => { throw Error('Unexpected open: ' + uri); }
+    }
+  };
+}
+function document(uri, languageId, lines, version = 1) {
+  return { uri, languageId, version, lineCount: lines.length, lineAt: i => ({ text: lines[i] }),
+    getWordRangeAtPosition(p, re) {
+      const line = lines[p.line];
+      if (!line) return;
+      const global = new RegExp(re, 'g');
+      for (const m of line.matchAll(global)) {
+        if (p.character >= m.index && p.character < m.index + m[0].length) return range(p.line, m.index, p.line, m.index + m[0].length);
+      }
+    }, getText: r => lines[r.start.line].slice(r.start.character, r.end.character),
+    validateRange: r => r };
+}
+function emitter() {
+  const handlers = new Set();
+  return { on: fn => { handlers.add(fn); return { dispose: () => handlers.delete(fn) }; },
+    async fire(value) { await Promise.all([...handlers].map(fn => fn(value))); } };
+}
+
+test('context distinguishes cross-file definitions/declarations and previews exact live macro, code and line', async () => {
+  const d = document(a, 'c', ['// q', '', 'int tick(int state) {', ' return state;', '}']);
+  const h = document(b, 'c', ['#define TICK(s) ((s) + 1)', 'int tick(int state);']);
+  const loc = { targetUri: a, targetRange: range(2, 0, 4, 1), targetSelectionRange: range(2, 4, 2, 8) };
+  const x = host({
+    'vscode.executeDefinitionProvider': [loc, loc],
+    'vscode.executeDeclarationProvider': [location(b, 1, 4), loc]
+  }, [d, h]);
+  assert.deepEqual(locationOf(loc).range.start, pos(2, 4));
+  const r = await createModel(x).context(request(a));
+  assert.deepEqual(r.items.map(row => [row.path, row.kinds]), [[a.path, ['definition', 'declaration']], [b.path, ['declaration']]]);
+  const lines = r.items[0].lines;
+  assert.equal(lines.find(row => row.selected).line, 3);
+  assert.deepEqual(lines[2].highlight, [4, 8]);
+  assert(lines.some(row => row.text.includes('return state')));
+  assert(!r.limited);
+
+  const macro = host({ 'vscode.executeDefinitionProvider': [location(b, 0, 8)] }, [h]);
+  const m = await createModel(macro).context(request(a, 'TICK', 'c'));
+  assert.deepEqual(m.items[0].lines[0].highlight, [8, 12]);
+  assert.equal(m.items[0].lines[0].text, '#define TICK(s) ((s) + 1)');
+});
+
+test('provider identity stays opaque, call and C++ inheritance directions stay distinct', async () => {
+  const current = hierarchy(c, 2, 'tick'), caller = hierarchy(a, 10, 'task'), callee = hierarchy(c, 18, 'write');
+  const parent = hierarchy(c, 27, 'Base', 22), child = hierarchy(c, 34, 'Derived', 22);
+  const cross = uri('/root/other/a.c');
+  const f = host({
+    'vscode.prepareCallHierarchy': [current],
+    'vscode.provideIncomingCalls': item => { assert.equal(item, current); return [{ from: caller, fromRanges: [range(12)] }]; },
+    'vscode.provideOutgoingCalls': item => { assert.equal(item, current); return [{ to: callee, fromRanges: [range(4)] }]; },
+    'vscode.prepareTypeHierarchy': [parent],
+    'vscode.provideSupertypes': item => { assert.equal(item, parent); return [hierarchy(c, 12, 'Root')]; },
+    'vscode.provideSubtypes': item => { assert.equal(item, parent); return [child]; },
+    'vscode.executeReferenceProvider': [location(a, 13, 8), location(a, 13, 8), location(cross, 13, 8)]
+  });
+  const r = await createModel(f).relations(request(c));
+  assert.equal(r.groups.incoming.items[0].name, 'task');
+  assert.equal(r.groups.incoming.items[0].location.range.start.line, 10);
+  assert.equal(r.groups.outgoing.items[0].name, 'write');
+  assert.equal(r.groups.outgoing.items[0].location.uri, c);
+  assert.equal(r.groups.outgoing.items[0].location.range.start.line, 18);
+  const types = await createModel(f).relations(request(c, 'Base'));
+  assert.equal(types.groups.supertypes.items[0].name, 'Root');
+  assert.equal(types.groups.subtypes.items[0].name, 'Derived');
+  assert.equal(r.groups.references.items.length, 2);
+});
+
+test('pure C struct member references retain exact occurrences, group in their enclosing function and never infer inheritance', async () => {
+  const f = host({
+    'vscode.executeReferenceProvider': [location(a, 11, 7), location(a, 12, 14), location(a, 18, 7), location(b, 3, 8)],
+    'vscode.executeDocumentSymbolProvider': () => [
+      { kind: 11, name: 'measure', range: range(10, 0, 15, 1), children: [{ kind: 12, name: 'state', range: range(11) }] },
+      { kind: 11, name: 'publish', range: range(17, 0, 20, 1) }
+    ],
+    'vscode.prepareTypeHierarchy': () => assert.fail('must not ask for C inheritance')
+  });
+  const r = await createModel(f).relations(request(a, 'state', 'c'));
+  assert.deepEqual(r.groups.references.items.map(i => i.scope), ['measure', 'measure', 'publish', undefined]);
+  assert.equal(r.groups.references.items[0].scopeKey, r.groups.references.items[1].scopeKey);
+  assert.equal(r.groups.supertypes.state, 'not-applicable');
+  assert.equal(r.groups.subtypes.state, 'not-applicable');
+  assert(!f.calls.some(([name]) => name === 'vscode.prepareTypeHierarchy'));
+  assert.equal(f.calls.filter(([name]) => name === 'vscode.executeDocumentSymbolProvider').length, 1);
+});
+
+test('unreported hierarchy, provider rejection and bounded references are distinguishable', async () => {
+  const x = host({
+    'vscode.executeReferenceProvider': Array.from({ length: 1600 }, (_, i) => location(a, i)),
+    'vscode.prepareCallHierarchy': () => { throw Error('provider offline'); }
+  });
+  const r = await createModel(x).relations(request(a));
+  assert.equal(r.groups.incoming.state, 'unavailable');
+  assert.equal(r.groups.outgoing.state, 'unavailable');
+  assert.equal(r.groups.supertypes.state, 'unreported');
+  assert.equal(r.groups.references.items.length, 60);
+  assert(r.groups.references.limited);
+});
+
+test('oversize or unsafe provider URI cannot cause an unbounded read', async () => {
+  const x = host({ 'vscode.executeDefinitionProvider': [location(uri('/blackhole', 'https'), 0),
+    location(b, 0)] }, [], { stat: async () => ({ size: 8 * 1024 * 1024 }) });
+  let reads = 0;
+  x.workspace.openTextDocument = async () => { reads++; throw Error('must not open'); };
+  const r = await createModel(x).context(request(a));
+  assert.equal(r.items.length, 1);
+  assert.equal(r.items[0].previewState, 'large');
+  assert.equal(reads, 0);
+});
+
+test('provider timeouts do not release the slot until the actual command settles', async () => {
+  const wait = deferred();
+  let calls = 0;
+  const query = createQueryRunner(async () => { calls++; return wait.promise; }, 15, 1);
+  assert.equal((await query('vscode.test')).state, 'timeout');
+  assert.equal((await query('vscode.test')).state, 'busy');
+  assert.equal(calls, 1);
+  wait.resolve([1]);
+  await tick(2);
+  assert.deepEqual(await query('vscode.test'), { state: 'ok', values: [1] });
+});
+
+test('debounce and revision suppress old results before the replacement query even starts', async () => {
+  const old = deferred();
+  const log = [];
+  const keys = [];
+  const refresh = createRefresh({ delay: 15, publish: v => log.push(v),
+    queryContext: r => { keys.push(r.symbol); return r.symbol === 'old' ? old.promise : { id: r.symbol }; },
+    queryRelations: r => ({ id: r.symbol }) });
+  refresh.update(request(a, 'old'));
+  await until(() => keys.includes('old'), 'old query not started');
+  refresh.update(request(a, 'new'));
+  old.resolve({ id: 'old' });
+  await until(() => log.some(v => v.status === 'ready' && v.symbol === 'new'), 'replacement did not complete');
+  assert.deepEqual(keys, ['old', 'new']);
+  const afterNew = log.slice(log.findIndex(v => v.symbol === 'new'));
+  assert(!afterNew.some(v => v.context?.id === 'old' || v.relations?.id === 'old'));
+  refresh.dispose();
+});
+
+test('caret reads identifier, ignores whitespace and non-C/C++, and keys same symbol to document version', () => {
+  const editor = (document, character) => ({ document, selection: { active: pos(0, character) } });
+  const c1 = document(a, 'c', [' .data;']);
+  const c2 = document(a, 'c', [' .data;'], 2);
+  assert.equal(caretRequest(editor(c1, 3)).symbol, 'data');
+  assert.deepEqual(caretRequest(editor(c1, 3)).position, pos(0, 2));
+  assert.equal(caretRequest(editor(c1, 0)), undefined);
+  assert.equal(caretRequest(editor(document(a, 'markdown', ['data']), 1)), undefined);
+  assert.notEqual(caretRequest(editor(c1, 3)).key, caretRequest(editor(c2, 3)).key);
+});
+
+test('Webview entry point preserves current data, validates opaque clicks, and stops on Panel hide', async () => {
+  const messages = [], opened = [];
+  const inbound = emitter(), visible = emitter(), dispose = emitter(), active = emitter(),
+    selection = emitter(), change = emitter(), close = emitter();
+  const doc = document(a, 'c', ['int tick;']);
+  const editor = { document: doc, viewColumn: 1, selection: { active: pos(0, 5) } };
+  const vs = host({}, [doc]);
+  vs.Uri = { joinPath: (base, ...segments) => uri(base.path + '/' + segments.join('/')) };
+  vs.ViewColumn = { Active: -1 };
+  vs.workspace.openTextDocument = async u => { opened.push(u); return doc; };
+  vs.workspace.onDidChangeTextDocument = change.on;
+  vs.workspace.onDidCloseTextDocument = close.on;
+  vs.window = { activeTextEditor: editor, onDidChangeTextEditorSelection: selection.on, onDidChangeActiveTextEditor: active.on,
+    showTextDocument: async () => {}, showWarningMessage: assert.fail };
+  const view = { visible: true, onDidChangeVisibility: visible.on, onDidDispose: dispose.on,
+    webview: { onDidReceiveMessage: inbound.on, asWebviewUri: u => u.path,
+      cspSource: 'mock-resource', postMessage: async m => { messages.push(m); } } };
+  let runs = 0;
+  createProvider(vs, uri('/extension'), { context: async () => {
+    runs++; return { items: [{ location: location(a, 0, 4), path: a.path, kinds: ['definition'], lines: [] }] };
+  }, relations: async () => ({ groups: {} }) }).resolveWebviewView(view);
+  assert.match(view.webview.html, /Content-Security-Policy.+default-src 'none'/);
+  assert.match(view.webview.html, /Context Window.+Relation Window/);
+  assert.equal(view.webview.options.localResourceRoots.length, 1);
+  await inbound.fire({ type: 'ready' });
+  await until(() => messages.some(v => v.status === 'ready'), 'initial tooltip absent');
+  const last = messages.at(-1);
+  assert(!('location' in last.context.items[0]));
+  await inbound.fire({ type: 'open', revision: last.revision - 1, id: 'context:0' });
+  await inbound.fire({ type: 'open', revision: last.revision, id: 'file:/elsewhere' });
+  assert.equal(opened.length, 0);
+  await inbound.fire({ type: 'open', revision: last.revision, id: 'context:0' });
+  assert.deepEqual(opened, [a]);
+
+  view.visible = false;
+  await visible.fire();
+  await inbound.fire({ type: 'refresh' });
+  await selection.fire({ textEditor: editor });
+  await tick(200);
+  assert.equal(runs, 1);
+  await dispose.fire();
+});
+
+test('never reads a UNC or other remote authority; same-remote source remains usable', async () => {
+  const unc = { ...uri('/share/outside.h'), authority: 'other-machine' };
+  const remote = { ...uri('/root/remote.c', 'vscode-remote'), authority: 'ssh-remote+Home' };
+  const outside = { ...uri('/root/outside.h', 'vscode-remote'), authority: 'ssh-remote+Other' };
+  const stats = [];
+  const x = host({
+    'vscode.executeDefinitionProvider': [location(unc, 0), location(remote, 0), location(outside, 0)]
+  }, [], { stat: async u => { stats.push(u); return { size: 5 }; } });
+  x.workspace.openTextDocument = async u => document(u, 'c', ['int tick;']);
+  const r = await createModel(x).context(request(remote));
+  assert.deepEqual(stats, [remote]);
+  assert.deepEqual(r.items.map(i => [i.navigable, i.previewState]), [
+    [false, 'blocked'], [true, 'ok'], [false, 'blocked']
+  ]);
+});
+
+test('invalidated file stat never opens a document; timed out preview work cannot fill more slots', async () => {
+  const slow = deferred();
+  const locations = Array.from({ length: 8 }, (_, i) => location(uri('/root/f' + i + '.h'), 0));
+  let started = 0, opened = 0, valid = true;
+  const x = host({ 'vscode.executeDefinitionProvider': locations }, [],
+    { stat: async () => { started++; return slow.promise; } });
+  x.workspace.openTextDocument = async () => { opened++; return document(a, 'c', ['int tick;']); };
+  const m = createModel(x, { previewTimeout: 40 });
+  const first = m.context(request(a), () => valid);
+  await until(() => started === 3, 'first three preview slots not started');
+  valid = false;
+  const second = await m.context(request(b));
+  assert.equal(second.items.length, 8);
+  assert(second.items.every(row => row.previewState === 'busy'));
+  assert.equal(started, 3);
+  slow.resolve({ size: 5 });
+  await first;
+  assert.equal(opened, 0);
+});
+
+test('clangd field, variable and enclosure hierarchy roots never become fake calls or inheritance', async () => {
+  const field = hierarchy(a, 3, 'Sensor::level', 7);
+  const variable = hierarchy(a, 7, 'g_scale', 12);
+  const enclosed = hierarchy(a, 8, 'publish', 11);
+  const record = hierarchy(c, 2, 'Device', 22);
+  const x = host({
+    'vscode.prepareCallHierarchy': [field, variable, enclosed],
+    'vscode.prepareTypeHierarchy': [record],
+    'vscode.executeReferenceProvider': [location(a, 9, 5)],
+    'vscode.provideIncomingCalls': () => assert.fail('field is not callable'),
+    'vscode.provideOutgoingCalls': () => assert.fail('field is not callable'),
+    'vscode.provideSupertypes': () => assert.fail('record root differs from selected variable')
+  });
+  for (const [word, language] of [['level','c'],['g_scale','cpp'],['SCALE_RAW','c']]) {
+    const r = await createModel(x).relations(request(a, word, language));
+    assert.equal(r.name, word);
+    for (const k of ['incoming','outgoing','supertypes','subtypes']) assert.equal(r.groups[k].items.length, 0);
+    assert.equal(r.groups.references.items.length, 1);
+  }
+  assert(!x.calls.some(([id]) => id.startsWith('vscode.provide')));
+});
+
+test('qualified callable label matches the exact selected symbol rather than its containing type', async () => {
+  const method = hierarchy(c, 8, 'Driver::tick(int)', 5);
+  const callers = host({
+    'vscode.prepareCallHierarchy': [hierarchy(c, 3, 'unrelated', 11), method],
+    'vscode.provideIncomingCalls': v => { assert.equal(v, method); return [{from: hierarchy(a, 3, 'task')}]; }
+  });
+  const result = await createModel(callers).relations(request(c, 'tick'));
+  assert.equal(result.groups.incoming.items[0].name, 'task');
+  assert.equal(result.name, 'Driver::tick(int)');
+});
+
+test('template member symbols strip balanced template parameters without truncating across ::', async () => {
+  assert(isSelectedSymbol({ name: 'Foo<T>::bar<U>(int)' }, 'bar'));
+  assert(isSelectedSymbol({ name: 'ns::Map<K, V>::get(const K&)' }, 'get'));
+  assert(!isSelectedSymbol({ name: 'Foo<T>::bar<U>(int)' }, 'Foo'));
+
+  const method = hierarchy(c, 12, 'ns::Box<int, Alloc<int>>::reset()', 5);
+  const callers = host({
+    'vscode.prepareCallHierarchy': [method],
+    'vscode.provideIncomingCalls': v => { assert.equal(v, method); return [{ from: hierarchy(a, 5, 'init'), fromRanges: [range(6), range(8)] }]; }
+  });
+  const result = await createModel(callers).relations(request(c, 'reset'));
+  assert.equal(result.groups.incoming.items[0].name, 'init');
+  assert.equal(result.groups.incoming.items[0].callCount, 2);
+});
+
+test('busy slot release triggers automatic refresh recovery up to the retry bound', async () => {
+  const blocker = deferred();
+  let calls = 0;
+  let refresh;
+  const query = createQueryRunner(async () => {
+    calls += 1;
+    if (calls === 1) return blocker.promise;
+    return ['recovered'];
+  }, 200, 1, () => refresh?.retryIfBusy());
+  const snapshots = [];
+  refresh = createRefresh({
+    delay: 10,
+    publish: v => snapshots.push(v),
+    queryContext: async () => {
+      const res = await query('ctx');
+      return { items: [], providers: { definition: res.state }, recovered: res.values };
+    },
+    queryRelations: async () => ({ groups: {} })
+  });
+  const inflight = query('ctx');
+  await tick(5);
+  refresh.update(request(a, 'tick'));
+  await until(() => snapshots.some(s => s.status === 'ready' && s.context?.providers?.definition === 'busy'),
+    'expected initial busy snapshot');
+  blocker.resolve(['old']);
+  await inflight;
+  await until(() => snapshots.some(s => s.status === 'ready' && s.context?.providers?.definition === 'ok'),
+    'expected automatic recovery after slot release');
+  assert.equal(snapshots.at(-1).context.recovered[0], 'recovered');
+  refresh.dispose();
+});
+
+test('caret ignores C/C++ keywords; provider preserves last context on whitespace and supports pin, history, line jump and expand', async () => {
+  const messages = [];
+  const openedSelections = [];
+  const inbound = emitter(), visible = emitter(), dispose = emitter(), active = emitter(),
+    selection = emitter(), change = emitter(), close = emitter();
+  const lines = Array.from({ length: 40 }, (_, i) => i === 2 ? 'int tick(int x) {' : i === 3 ? '  return x + 1;' : '// line ' + (i + 1));
+  const doc = document(a, 'c', lines);
+  const docB = document(b, 'c', ['int other();', 'void use() { other(); }']);
+  const editor = { document: doc, viewColumn: 1, selection: { active: pos(2, 5) } };
+  const vs = host({
+    'vscode.executeDefinitionProvider': (_u, p) => p.line === 2 ? [location(a, 2, 4)] : [location(b, 0, 4)],
+    'vscode.executeDeclarationProvider': [],
+    'vscode.executeReferenceProvider': [location(a, 3, 2)],
+    'vscode.prepareCallHierarchy': [],
+    'vscode.prepareTypeHierarchy': []
+  }, [doc, docB]);
+  vs.Uri = { joinPath: (base, ...segments) => uri(base.path + '/' + segments.join('/')) };
+  vs.ViewColumn = { Active: -1 };
+  vs.workspace.openTextDocument = async () => doc;
+  vs.workspace.onDidChangeTextDocument = change.on;
+  vs.workspace.onDidCloseTextDocument = close.on;
+  vs.window = {
+    activeTextEditor: editor,
+    onDidChangeTextEditorSelection: selection.on,
+    onDidChangeActiveTextEditor: active.on,
+    showTextDocument: async (_d, opts) => { openedSelections.push(opts.selection); },
+    showWarningMessage: assert.fail
+  };
+  const view = {
+    visible: true,
+    onDidChangeVisibility: visible.on,
+    onDidDispose: dispose.on,
+    webview: {
+      onDidReceiveMessage: inbound.on,
+      asWebviewUri: u => u.path,
+      cspSource: 'mock-resource',
+      postMessage: async m => { messages.push(m); }
+    }
+  };
+  assert.equal(caretRequest({ document: doc, selection: { active: pos(3, 3) } }), undefined);
+
+  createProvider(vs, uri('/extension')).resolveWebviewView(view);
+  await inbound.fire({ type: 'ready' });
+  await until(() => messages.some(m => m.status === 'ready' && m.symbol === 'tick'), 'initial tick did not load');
+
+  // Moving to keyword/whitespace keeps last snapshot rather than flashing idle.
+  const prevCount = messages.length;
+  editor.selection = { active: pos(3, 3) };
+  await selection.fire({ textEditor: editor });
+  await tick(210);
+  assert.equal(messages.length, prevCount);
+
+  // Pin ignores navigation to another symbol until unpinned.
+  await inbound.fire({ type: 'togglePin' });
+  assert.equal(messages.at(-1).pinned, true);
+  vs.window.activeTextEditor = { document: docB, viewColumn: 1, selection: { active: pos(1, 14) } };
+  await active.fire(vs.window.activeTextEditor);
+  await tick(210);
+  assert.equal(messages.at(-1).symbol, 'tick');
+
+  // Unpin resumes tracking, records history, and allows back/forward.
+  await inbound.fire({ type: 'togglePin' });
+  await until(() => messages.some(m => m.status === 'ready' && m.symbol === 'other'), 'unpinned did not switch to other');
+  assert.equal(messages.at(-1).canBack, true);
+  await inbound.fire({ type: 'history', direction: 'back' });
+  await until(() => messages.at(-1)?.symbol === 'tick' && messages.at(-1)?.status === 'ready', 'history back failed');
+  assert.equal(messages.at(-1).canForward, true);
+
+  // Expand context and openLine validates bounds.
+  const rev = messages.at(-1).revision;
+  const beforeLen = messages.at(-1).context.items[0].lines.length;
+  await inbound.fire({ type: 'expandContext', revision: rev, id: 'context:0', direction: 'after' });
+  assert(messages.at(-1).context.items[0].lines.length > beforeLen);
+  await inbound.fire({ type: 'openLine', revision: rev, id: 'context:0', line: 9999 });
+  assert.equal(openedSelections.length, 0);
+  await inbound.fire({ type: 'openLine', revision: rev, id: 'context:0', line: 4 });
+  assert.deepEqual(openedSelections[0].start, pos(3, 0));
+
+  // Switching to non-C/C++ editor returns to idle.
+  vs.window.activeTextEditor = { document: document(uri('/readme.md'), 'markdown', ['hello']), selection: { active: pos(0, 1) } };
+  await active.fire(vs.window.activeTextEditor);
+  await until(() => messages.at(-1)?.status === 'idle', 'expected idle for non-C/C++');
+  await dispose.fire();
+});
+
+test('reference snippets read open documents and safe fs.readFile without calling openTextDocument', async () => {
+  const openDoc = document(a, 'c', ['int a;', '  sensor->level = 1;']);
+  const fsFile = uri('/root/other.c');
+  const blocked = uri('/share/outside.c');
+  const x = host({
+    'vscode.executeReferenceProvider': [location(a, 1, 10), location(fsFile, 1, 4), location(blocked, 0, 1)]
+  }, [openDoc], {
+    stat: async () => ({ size: 64 }),
+    readFile: async u => {
+      assert.equal(u.path, fsFile.path);
+      return Buffer.from('int x;\n  return sensor->level;\n', 'utf8');
+    }
+  });
+  const r = await createModel(x).relations(request(a, 'level', 'c'));
+  assert.equal(r.groups.references.items[0].snippet, 'sensor->level = 1;');
+  assert.equal(r.groups.references.items[1].snippet, 'return sensor->level;');
+  assert.equal(r.groups.references.items[2].snippet, undefined);
+});
+
+test('autoOpener opens panel once for supported C/C++ editor, restores editor focus, and respects autoOpen setting', async () => {
+  const docC = document(a, 'c', ['int tick;']);
+  const docMd = document(uri('/root/readme.md'), 'markdown', ['# hi']);
+  const cEditor = { document: docC, viewColumn: 1, selection: { active: pos(0, 4) } };
+  const mdEditor = { document: docMd, viewColumn: 1, selection: { active: pos(0, 1) } };
+  const executed = [];
+  const shown = [];
+  let setting = true;
+  const mockVscode = {
+    commands: { executeCommand: async cmd => { executed.push(cmd); } },
+    workspace: { getConfiguration: () => ({ get: (_k, def) => (setting === undefined ? def : setting) }) },
+    window: { showTextDocument: async (doc, opts) => { shown.push([doc, opts]); } }
+  };
+
+  // Non-C/C++ editor does not trigger auto-open.
+  const opener = createAutoOpener(mockVscode);
+  await opener.maybeOpen(mdEditor);
+  assert.equal(executed.length, 0);
+
+  // Disabled configuration does not trigger auto-open.
+  setting = false;
+  await opener.maybeOpen(cEditor);
+  assert.equal(executed.length, 0);
+
+  // Enabled configuration opens once and restores focus to source editor.
+  setting = true;
+  await opener.maybeOpen(cEditor);
+  await opener.maybeOpen(cEditor);
+  assert.deepEqual(executed, ['sourceInsightPanels.view.focus']);
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0][0], docC);
+  assert.equal(shown[0][1].preserveFocus, false);
+
+  // Pre-resolved view skips auto-open.
+  const opener2 = createAutoOpener(mockVscode);
+  opener2.markOpened();
+  await opener2.maybeOpen(cEditor);
+  assert.equal(executed.length, 1);
+});
+
+test('parseSource extracts C functions, macros, structs, calls while ignoring comments and strings', () => {
+  const code = [
+    '/* fake_fn(); */',
+    '#define WAIT_INIT_TIMER 10U',
+    'typedef struct { int level; } SensorCfg;',
+    'extern uint8 sensor_get_check_flag(void);',
+    'static void helper(void) {',
+    '  const char *msg = "sensor_get_check_flag();";',
+    '  helper_inner();',
+    '}',
+    'void sensor_get_check_flag(void) {',
+    '  helper();',
+    '  helper();',
+    '}'
+  ].join('\n');
+  const parsed = parseSource(code, 'check.c');
+  assert(parsed.defs.some(d => d.name === 'WAIT_INIT_TIMER' && !d.isFunction));
+  assert(parsed.defs.some(d => d.name === 'SensorCfg' && !d.isFunction));
+  assert(parsed.defs.some(d => d.name === 'sensor_get_check_flag' && d.kind === 'declaration' && d.isFunction));
+  assert(parsed.defs.some(d => d.name === 'sensor_get_check_flag' && d.kind === 'definition' && d.isFunction));
+  assert(!parsed.calls.some(c => c.callee === 'fake_fn'));
+  assert(!parsed.calls.some(c => c.callee === 'sensor_get_check_flag'));
+  const callsToHelper = parsed.calls.filter(c => c.callee === 'helper');
+  assert.equal(callsToHelper.length, 2);
+});
+
+test('computeBlockCommentState detects whether preview snippet starts inside a multi-line comment', () => {
+  const lines = [
+    '/******************************************************************************',
+    ' * Function Name: sensor_get_check_flag',
+    ' * Return: none',
+    ' * Author: 2026/11/25, demo_author create this function',
+    ' ******************************************************************************/',
+    'void sensor_get_check_flag(void) {',
+    '  return;',
+    '}'
+  ];
+  const doc = document(a, 'c', lines);
+  assert.equal(computeBlockCommentState(doc, 0), false);
+  assert.equal(computeBlockCommentState(doc, 2), true);
+  assert.equal(computeBlockCommentState(doc, 5), false);
+});
+
+test('workspace indexer provides instant phase-1 context/relations and LRU cache serves repeat lookups without LSP delay', async () => {
+  const fileA = uri('/root/check.c');
+  const fileB = uri('/root/app.c');
+  const docA = document(fileA, 'c', [
+    'static int helper(void) { return 1; }',
+    'void run_task(void) {',
+    '  helper();',
+    '}'
+  ]);
+  const docB = document(fileB, 'c', [
+    'extern void run_task(void);',
+    'void main_loop(void) {',
+    '  run_task();',
+    '  run_task();',
+    '}'
+  ]);
+  const textByUri = new Map([[fileA.toString(), docA], [fileB.toString(), docB]]);
+  const vs = host({}, [docA, docB], {
+    stat: async () => ({ mtime: 1, size: 100 }),
+    readFile: async u => Buffer.from(Array.from({ length: textByUri.get(u.toString()).lineCount }, (_, i) => textByUri.get(u.toString()).lineAt(i).text).join('\n'), 'utf8')
+  });
+  vs.workspace.findFiles = async () => [fileA, fileB];
+  docA.getText = () => Array.from({ length: docA.lineCount }, (_, i) => docA.lineAt(i).text).join('\n');
+  docB.getText = () => Array.from({ length: docB.lineCount }, (_, i) => docB.lineAt(i).text).join('\n');
+
+  const indexer = createWorkspaceIndexer(vs);
+  await indexer.rebuild();
+
+  let lspCalls = 0;
+  vs.commands.executeCommand = async cmd => {
+    lspCalls += 1;
+    if (cmd === 'vscode.executeDefinitionProvider') return [location(fileA, 1, 5)];
+    return [];
+  };
+  const model = createModel(vs, { indexer });
+  const req = request(fileB, 'run_task', 'c');
+
+  // Phase 1 fast lookup hits pre-built index immediately with 0 LSP calls
+  const fastCtx = await model.fastContext(req);
+  const fastRel = await model.fastRelations(req);
+  assert.equal(fastCtx.source, 'index');
+  assert(fastCtx.items.some(i => i.kinds.includes('definition') && i.path.includes('check.c')));
+  assert.equal(fastRel.source, 'index');
+  assert.equal(fastRel.groups.incoming.items[0].name, 'main_loop');
+  assert.equal(fastRel.groups.incoming.items[0].callCount, 2);
+  assert.equal(lspCalls, 0);
+
+  // Full query runs LSP & caches result; subsequent fastContext hits LRU cache
+  await model.context(req);
+  const callsAfterFull = lspCalls;
+  const cachedCtx = await model.fastContext(req);
+  assert.equal(cachedCtx.cached, true);
+  assert.equal(lspCalls, callsAfterFull);
+  indexer.dispose();
+});
+
+test('LSP and indexer preserve exact sorted call occurrences and expand 2-level hierarchy without cycles', async () => {
+  const rootFn = hierarchy(c, 5, 'frame_get_packet');
+  const l1A = hierarchy(a, 10, 'bus_frame_handler');
+  const l1B = hierarchy(a, 30, 'rx_hook_primary');
+  const l2A = hierarchy(b, 8, 'sensor_handler_10ms');
+  const x = host({
+    'vscode.prepareCallHierarchy': [rootFn],
+    'vscode.provideIncomingCalls': item => {
+      if (item === rootFn) {
+        return [
+          { from: l1A, fromRanges: [range(224, 4), range(196, 4), range(210, 4)] },
+          { from: l1B, fromRanges: [range(35, 2)] }
+        ];
+      }
+      if (item === l1A) {
+        return [
+          { from: l2A, fromRanges: [range(15, 2)] },
+          { from: rootFn, fromRanges: [range(7, 2)] } // cycle back to root must be filtered
+        ];
+      }
+      return [];
+    },
+    'vscode.provideOutgoingCalls': () => []
+  });
+  const rel = await createModel(x).relations({ ...request(c, 'frame_get_packet', 'c'), depth: 2 });
+  assert.equal(rel.depth, 2);
+  const firstCaller = rel.groups.incoming.items[0];
+  assert.deepEqual(firstCaller.occurrences.map(o => o.line), [197, 211, 225]);
+  assert.equal(firstCaller.children.length, 1);
+  assert.equal(firstCaller.children[0].name, 'sensor_handler_10ms');
+  assert.equal(firstCaller.children[0].occurrences[0].line, 16);
+});
+
+test('provider registers opaque IDs for occurrences and children, handles setDepth, and suppresses sync after relation jump', async () => {
+  const messages = [];
+  const openedSelections = [];
+  const inbound = emitter(), visible = emitter(), dispose = emitter(), active = emitter(),
+    selection = emitter(), change = emitter(), close = emitter();
+  const docC = document(c, 'c', Array.from({ length: 30 }, (_, i) => i === 5 ? 'void frame_get_packet(void) {}' : '// ' + i));
+  const docA = document(a, 'c', Array.from({ length: 240 }, (_, i) => i === 196 ? '  frame_get_packet();' : i === 210 ? '  frame_get_packet();' : '// ' + i));
+  const editorC = { document: docC, viewColumn: 1, selection: { active: pos(5, 6) } };
+  const vs = host({}, [docC, docA]);
+  vs.Uri = { joinPath: (base, ...segments) => uri(base.path + '/' + segments.join('/')) };
+  vs.ViewColumn = { Active: -1 };
+  vs.workspace.openTextDocument = async u => (u.toString() === docA.uri.toString() ? docA : docC);
+  vs.workspace.onDidChangeTextDocument = change.on;
+  vs.workspace.onDidCloseTextDocument = close.on;
+  vs.window = {
+    activeTextEditor: editorC,
+    onDidChangeTextEditorSelection: selection.on,
+    onDidChangeActiveTextEditor: active.on,
+    showTextDocument: async (_d, opts) => { openedSelections.push(opts.selection); },
+    showWarningMessage: assert.fail
+  };
+  const view = {
+    visible: true,
+    onDidChangeVisibility: visible.on,
+    onDidDispose: dispose.on,
+    webview: {
+      onDidReceiveMessage: inbound.on,
+      asWebviewUri: u => u.path,
+      cspSource: 'mock-resource',
+      postMessage: async m => { messages.push(m); }
+    }
+  };
+  const queriedDepths = [];
+  const mockModel = {
+    context: async () => ({ items: [] }),
+    relations: async req => {
+      queriedDepths.push(req.depth || 1);
+      return {
+        name: 'frame_get_packet',
+        depth: req.depth || 1,
+        groups: {
+          incoming: {
+            state: 'ok',
+            limited: false,
+            items: [{
+              location: location(a, 10, 0),
+              name: 'bus_frame_handler',
+              navigable: true,
+              path: a.path,
+              occurrences: [
+                { location: location(a, 196, 2), line: 197 },
+                { location: location(a, 210, 2), line: 211 }
+              ],
+              ...(req.depth === 2 ? {
+                children: [{ location: location(b, 4, 0), name: 'sensor_handler_10ms', navigable: true, path: b.path }]
+              } : {})
+            }]
+          }
+        }
+      };
+    }
+  };
+  createProvider(vs, uri('/extension'), mockModel).resolveWebviewView(view);
+  await inbound.fire({ type: 'ready', depth: 1 });
+  await until(() => messages.some(m => m.status === 'ready' && m.relations?.groups?.incoming?.items?.length), 'initial relation ready');
+
+  // Switch depth to 2
+  await inbound.fire({ type: 'setDepth', depth: 2 });
+  await until(() => queriedDepths.includes(2) && messages.at(-1)?.relations?.groups?.incoming?.items[0]?.children?.length === 1,
+    'expected depth 2 children');
+  const snap = messages.at(-1);
+  const occId = snap.relations.groups.incoming.items[0].occurrences[1].id;
+  assert.equal(occId, 'incoming:0:o1');
+
+  // Click line occurrence inside function card and ensure immediate selection event does not overwrite symbol
+  await inbound.fire({ type: 'open', revision: snap.revision, id: occId });
+  assert.deepEqual(openedSelections[0].start, pos(210, 2));
+  const msgCountAfterJump = messages.length;
+  vs.window.activeTextEditor = { document: docA, viewColumn: 1, selection: { active: pos(196, 3) } };
+  await selection.fire({ textEditor: vs.window.activeTextEditor });
+  await tick(100);
+  assert.equal(messages.length, msgCountAfterJump);
+  await dispose.fire();
+});
+
+test('clampFontSize bounds values and provider syncs setFontSize and configuration changes', async () => {
+  assert.equal(clampFontSize(undefined), 14);
+  assert.equal(clampFontSize(5), 10);
+  assert.equal(clampFontSize(99), 26);
+  assert.equal(clampFontSize(17.6), 18);
+
+  const messages = [];
+  const updates = [];
+  const inbound = emitter(), visible = emitter(), dispose = emitter(), active = emitter(),
+    selection = emitter(), change = emitter(), close = emitter(), configChange = emitter();
+  let configuredSize = 16;
+  const vs = host({}, []);
+  vs.Uri = { joinPath: (base, ...segments) => uri(base.path + '/' + segments.join('/')) };
+  vs.ViewColumn = { Active: -1 };
+  vs.ConfigurationTarget = { Global: 1 };
+  vs.workspace.onDidChangeTextDocument = change.on;
+  vs.workspace.onDidCloseTextDocument = close.on;
+  vs.workspace.onDidChangeConfiguration = configChange.on;
+  vs.workspace.getConfiguration = () => ({
+    get: (_k, def) => configuredSize ?? def,
+    update: async (key, val, target) => { configuredSize = val; updates.push([key, val, target]); }
+  });
+  vs.window = { activeTextEditor: undefined, onDidChangeTextEditorSelection: selection.on, onDidChangeActiveTextEditor: active.on };
+  const view = {
+    visible: true,
+    onDidChangeVisibility: visible.on,
+    onDidDispose: dispose.on,
+    webview: { onDidReceiveMessage: inbound.on, asWebviewUri: u => u.path, cspSource: 'mock-resource',
+      postMessage: async m => { messages.push(m); } }
+  };
+
+  createProvider(vs, uri('/extension'), { context: async () => ({ items: [] }), relations: async () => ({ groups: {} }) }).resolveWebviewView(view);
+  await inbound.fire({ type: 'ready' });
+  assert(messages.some(m => m.type === 'fontSize' && m.fontSize === 16));
+
+  await inbound.fire({ type: 'setFontSize', fontSize: 32 });
+  assert.equal(messages.at(-1).type, 'fontSize');
+  assert.equal(messages.at(-1).fontSize, 26);
+  assert.deepEqual(updates.at(-1), ['fontSize', 26, 1]);
+
+  configuredSize = 18;
+  await configChange.fire({ affectsConfiguration: key => key === 'sourceInsightPanels.fontSize' });
+  assert.equal(messages.at(-1).fontSize, 18);
+  await dispose.fire();
+});
+
+test('jumpToTarget converts plain index/openLine ranges into real vscode.Range before validateRange', async () => {
+  const messages = [];
+  const opened = [];
+  const inbound = emitter(), visible = emitter(), dispose = emitter(), active = emitter(),
+    selection = emitter(), change = emitter(), close = emitter();
+  class StrictRange {
+    constructor(sl, sc, el, ec) {
+      this.start = { line: sl, character: sc };
+      this.end = { line: el, character: ec };
+    }
+  }
+  const docC = {
+    ...document(c, 'c', ['void root(void) {}']),
+    validateRange: r => {
+      if (!(r instanceof StrictRange)) throw new TypeError('Illegal argument: range');
+      return r;
+    }
+  };
+  const docA = {
+    ...document(a, 'c', ['// 0', 'void bus_disable_standby(void) {}', 'void call_site(void) { root(); }']),
+    validateRange: r => {
+      if (!(r instanceof StrictRange)) throw new TypeError('Illegal argument: range');
+      return r;
+    }
+  };
+  const vs = host({}, [docC, docA]);
+  vs.Range = StrictRange;
+  vs.Uri = { joinPath: (base, ...segments) => uri(base.path + '/' + segments.join('/')) };
+  vs.ViewColumn = { Active: -1 };
+  vs.workspace.openTextDocument = async u => (u.toString() === docA.uri.toString() ? docA : docC);
+  vs.workspace.onDidChangeTextDocument = change.on;
+  vs.workspace.onDidCloseTextDocument = close.on;
+  vs.window = {
+    activeTextEditor: { document: docC, viewColumn: 1, selection: { active: pos(0, 6) } },
+    onDidChangeTextEditorSelection: selection.on,
+    onDidChangeActiveTextEditor: active.on,
+    showTextDocument: async (d, opts) => { opened.push([d.uri.path, opts.selection]); },
+    showWarningMessage: msg => assert.fail('Unexpected warning: ' + msg)
+  };
+  const view = {
+    visible: true,
+    onDidChangeVisibility: visible.on,
+    onDidDispose: dispose.on,
+    webview: {
+      onDidReceiveMessage: inbound.on,
+      asWebviewUri: u => u.path,
+      cspSource: 'mock-resource',
+      postMessage: async m => { messages.push(m); }
+    }
+  };
+  const plainIndexModel = {
+    context: async () => ({ items: [{ location: location(a, 1, 5), path: a.path, kinds: ['definition'],
+      lines: [{ line: 2, text: 'void bus_disable_standby(void) {}' }], fromLine: 1, throughLine: 3 }] }),
+    relations: async () => ({
+      name: 'root',
+      groups: {
+        incoming: {
+          state: 'ok',
+          limited: false,
+          items: [{
+            location: location(a, 1, 5),
+            name: 'bus_disable_standby',
+            navigable: true,
+            path: a.path,
+            occurrences: [{ location: location(a, 2, 23), line: 3 }]
+          }]
+        }
+      }
+    })
+  };
+  createProvider(vs, uri('/extension'), plainIndexModel).resolveWebviewView(view);
+  await inbound.fire({ type: 'ready' });
+  await until(() => messages.some(m => m.status === 'ready' && m.relations?.groups?.incoming?.items?.length), 'ready');
+  const rev = messages.at(-1).revision;
+
+  await inbound.fire({ type: 'open', revision: rev, id: 'incoming:0' });
+  await inbound.fire({ type: 'open', revision: rev, id: 'incoming:0:o0' });
+  await inbound.fire({ type: 'openLine', revision: rev, id: 'context:0', line: 2 });
+  assert.equal(opened.length, 3);
+  assert(opened.every(([, sel]) => sel instanceof StrictRange));
+  assert.deepEqual(opened[0][1].start, pos(1, 5));
+  assert.deepEqual(opened[1][1].start, pos(2, 23));
+  assert.deepEqual(opened[2][1].start, pos(1, 0));
+  await dispose.fire();
+});
+
+test('clicking relation item keeps Relation Window intact across editor sync, autoSave index updates, and resumes on user move', async () => {
+  const messages = [];
+  const inbound = emitter(), visible = emitter(), dispose = emitter(), active = emitter(),
+    selection = emitter(), change = emitter(), close = emitter(), indexUpdated = emitter();
+  const docC = document(c, 'c', ['void root(void) {}']);
+  const docA = document(a, 'c', ['// 0', 'void caller_fn(void) {}', 'void call_site(void) { caller_fn(); }']);
+  const editorC = { document: docC, viewColumn: 1, selection: { active: pos(0, 6) } };
+  const vs = host({}, [docC, docA]);
+  vs.Uri = { joinPath: (base, ...segments) => uri(base.path + '/' + segments.join('/')) };
+  vs.ViewColumn = { Active: -1 };
+  vs.TextEditorSelectionChangeKind = { Keyboard: 1, Mouse: 2, Command: 3 };
+  vs.workspace.openTextDocument = async u => (u.toString() === docA.uri.toString() ? docA : docC);
+  vs.workspace.onDidChangeTextDocument = change.on;
+  vs.workspace.onDidCloseTextDocument = close.on;
+  vs.window = {
+    activeTextEditor: editorC,
+    onDidChangeTextEditorSelection: selection.on,
+    onDidChangeActiveTextEditor: active.on,
+    showTextDocument: async () => {},
+    showWarningMessage: assert.fail
+  };
+  const view = {
+    visible: true,
+    onDidChangeVisibility: visible.on,
+    onDidDispose: dispose.on,
+    webview: {
+      onDidReceiveMessage: inbound.on,
+      asWebviewUri: u => u.path,
+      cspSource: 'mock-resource',
+      postMessage: async m => { messages.push(m); }
+    }
+  };
+  const queried = [];
+  const fakeModel = {
+    context: async req => { queried.push('ctx:' + req.symbol); return { items: [{ location: location(c, 0, 5), path: c.path, kinds: ['definition'], lines: [] }] }; },
+    relations: async req => {
+      queried.push('rel:' + req.symbol);
+      return {
+        name: req.symbol,
+        groups: {
+          incoming: { state: 'ok', limited: false, items: [{ location: location(a, 1, 5), name: 'caller_fn', navigable: true, path: a.path }] }
+        }
+      };
+    },
+    invalidateCache: () => {}
+  };
+  const indexerController = { onDidUpdate: indexUpdated.on };
+  createProvider(vs, uri('/extension'), fakeModel, undefined, indexerController).resolveWebviewView(view);
+  await inbound.fire({ type: 'ready' });
+  await until(() => messages.some(m => m.status === 'ready' && m.symbol === 'root'), 'initial root ready');
+  const initialCount = messages.length;
+
+  // Jump via Relation item to docA line 1
+  const rev = messages.at(-1).revision;
+  await inbound.fire({ type: 'open', revision: rev, id: 'incoming:0' });
+  const editorA = { document: docA, viewColumn: 1, selection: { active: pos(1, 6) } };
+  vs.window.activeTextEditor = editorA;
+
+  // Programmatic active-editor / Command selection / autoSave index updates must NOT refresh Relation Window
+  await active.fire(editorA);
+  await selection.fire({ textEditor: editorA, kind: vs.TextEditorSelectionChangeKind.Command });
+  await indexUpdated.fire();
+  await tick(100);
+  assert.equal(messages.length, initialCount);
+  assert.equal(messages.at(-1).symbol, 'root');
+
+  // Explicit user mouse move to another symbol in docA resumes tracking
+  editorA.selection = { active: pos(2, 24) };
+  await selection.fire({ textEditor: editorA, kind: vs.TextEditorSelectionChangeKind.Mouse });
+  await until(() => messages.some(m => m.symbol === 'caller_fn' && m.status === 'ready'), 'user mouse move should resume tracking');
+  await dispose.fire();
+});
+
+test('detectLocale maps VS Code language codes to en, zh, or ja and webview renders matching locale', () => {
+  assert.equal(detectLocale({ env: { language: 'en' } }), 'en');
+  assert.equal(detectLocale({ env: { language: 'en-US' } }), 'en');
+  assert.equal(detectLocale({ env: { language: 'zh-cn' } }), 'zh');
+  assert.equal(detectLocale({ env: { language: 'zh-tw' } }), 'zh');
+  assert.equal(detectLocale({ env: { language: 'ja' } }), 'ja');
+  assert.equal(detectLocale({ env: { language: 'fr' } }), 'en');
+
+  const checkHtml = lang => {
+    const view = {
+      visible: false,
+      onDidChangeVisibility: () => ({ dispose() {} }),
+      onDidDispose: () => ({ dispose() {} }),
+      webview: { onDidReceiveMessage: () => ({ dispose() {} }), asWebviewUri: u => u.path, cspSource: 'csp', postMessage: async () => {} }
+    };
+    const vs = host({});
+    vs.env = { language: lang };
+    vs.Uri = { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) };
+    vs.workspace.onDidChangeTextDocument = () => ({ dispose() {} });
+    vs.workspace.onDidCloseTextDocument = () => ({ dispose() {} });
+    vs.window = {
+      activeTextEditor: undefined,
+      onDidChangeTextEditorSelection: () => ({ dispose() {} }),
+      onDidChangeActiveTextEditor: () => ({ dispose() {} })
+    };
+    createProvider(vs, uri('/ext'), { context: async () => ({ items: [] }), relations: async () => ({ groups: {} }) }).resolveWebviewView(view);
+    return view.webview.html;
+  };
+
+  assert.match(checkHtml('en'), /<html lang="en" data-locale="en">/);
+  assert.match(checkHtml('en'), /Waiting for symbol\./);
+  assert.match(checkHtml('zh-cn'), /<html lang="zh-CN" data-locale="zh">/);
+  assert.match(checkHtml('ja'), /<html lang="ja" data-locale="ja">/);
+});

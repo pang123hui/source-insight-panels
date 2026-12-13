@@ -1,0 +1,113 @@
+{
+  "name": "source-insight-panels",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "1.0.0",
+  "publisher": "alex-pang",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pang123hui/source-insight-panels.git"
+  },
+  "homepage": "https://github.com/pang123hui/source-insight-panels#readme",
+  "bugs": {
+    "url": "https://github.com/pang123hui/source-insight-panels/issues"
+  },
+  "keywords": [
+    "source-insight",
+    "c",
+    "cpp",
+    "call-hierarchy",
+    "context-window",
+    "relation-window"
+  ],
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./src/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onView:sourceInsightPanels.view",
+    "onCommand:sourceInsightPanels.open",
+    "onLanguage:c",
+    "onLanguage:cpp",
+    "onLanguage:cuda-cpp"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "sourceInsightPanels.open",
+        "title": "%commands.open.title%",
+        "category": "Source Insight"
+      },
+      {
+        "command": "sourceInsightPanels.rebuildIndex",
+        "title": "%commands.rebuildIndex.title%",
+        "category": "Source Insight"
+      },
+      {
+        "command": "sourceInsightPanels.toggleBottomFullWidth",
+        "title": "%commands.toggleBottomFullWidth.title%",
+        "category": "Source Insight"
+      }
+    ],
+    "viewsContainers": {
+      "panel": [
+        {
+          "id": "source-insight-panels",
+          "title": "%viewsContainers.sourceInsightPanels.title%",
+          "icon": "media/panel.svg"
+        }
+      ]
+    },
+    "views": {
+      "source-insight-panels": [
+        {
+          "type": "webview",
+          "id": "sourceInsightPanels.view",
+          "name": "%views.sourceInsightPanels.view.name%"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Source Insight Panels",
+      "properties": {
+        "sourceInsightPanels.autoOpen": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.autoOpen.description%"
+        },
+        "sourceInsightPanels.preIndex": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.preIndex.description%"
+        },
+        "sourceInsightPanels.fontSize": {
+          "type": "number",
+          "default": 14,
+          "minimum": 10,
+          "maximum": 26,
+          "description": "%config.fontSize.description%"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "check": "node --check src/extension.js && node --check src/model.js && node --check src/refresh.js && node --check src/indexer.js && node --check media/panel.js && node --check scripts/pack-vsix.mjs",
+    "pack": "node scripts/pack-vsix.mjs"
+  }
+}

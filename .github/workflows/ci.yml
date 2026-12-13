@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm run check
+      - run: npm test
+      - run: npm run pack
+      - name: Verify VSIX artifacts
+        shell: bash
+        run: |
+          test -s dist/source-insight-panels-*.vsix
+          test -s dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt

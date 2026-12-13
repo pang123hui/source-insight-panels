@@ -1,0 +1,12 @@
+{
+  "displayName": "Source Insight Panels",
+  "description": "VS Code の下部パネルに Source Insight 風の Context Window と 1〜2 階層 Relation Graph を表示（C/C++ 対応）",
+  "viewsContainers.sourceInsightPanels.title": "Source Insight",
+  "views.sourceInsightPanels.view.name": "Context & Relation",
+  "commands.open.title": "パネルを開く / フォーカス",
+  "commands.rebuildIndex.title": "シンボルインデックスを再構築",
+  "commands.toggleBottomFullWidth.title": "下部パネルの全幅表示を切り替え",
+  "config.autoOpen.description": "ワークスペースを開いたとき、起動時に Source Insight パネルを自動的に開きます。",
+  "config.preIndex.description": "バックグラウンドで軽量な C/C++ シンボルインデックスを事前構築し、Context と Relation を即座に表示します。",
+  "config.fontSize.description": "Context Window と Relation Window の既定フォントサイズ（px、10〜26）。"
+}
