@@ -52,10 +52,10 @@ VS Code の下部パネルでカーソルに追従する **Context Window（左�
 ## インストール
 
 ### 方法 1: VSIX からインストール（推奨）
-1. [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) から `source-insight-panels-1.0.0.vsix` をダウンロードします。
+1. [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) から `source-insight-panels-1.0.1.vsix` をダウンロードします。
 2. VS Code の拡張機能ビュー右上 `...` → **VSIX からのインストール…**、または以下のコマンドを実行します：
    ```bash
-   code --install-extension source-insight-panels-1.0.0.vsix
+   code --install-extension source-insight-panels-1.0.1.vsix
    ```
 
 ### 方法 2: ソースからビルド
@@ -66,7 +66,7 @@ cd source-insight-panels
 npm run check
 npm test
 npm run pack
-code --install-extension dist/source-insight-panels-1.0.0.vsix --force
+code --install-extension dist/source-insight-panels-1.0.1.vsix --force
 ```
 
 ---
