@@ -88,11 +88,12 @@ summary { padding: 4px 8px; cursor: pointer; }
   font: var(--si-code-size)/1.45 var(--vscode-editor-font-family, Consolas, monospace);
   background: var(--vscode-editor-background); color: var(--vscode-editor-foreground); }
 .code-row { display: flex; width: max-content; min-width: 100%; min-height: 1.4em; }
+.code-row.navigable:hover:not(.hit) { background: var(--hover); }
 .hit { background: var(--vscode-editor-lineHighlightBackground, var(--hover)); border-left: 2px solid var(--accent); margin-left: -2px; }
 .line-no { text-align: right; width: 3.8em; padding-right: 10px; user-select: none; flex-shrink: 0; }
 .line-no.clickable { cursor: pointer; }
 .line-no.clickable:hover { color: var(--accent); text-decoration: underline; }
-.source { white-space: pre; }
+.source { white-space: pre; flex: 1; }
 .identifier { color: inherit; background: var(--vscode-editor-findMatchHighlightBackground, #c7884077); border-radius: 2px; }
 .tok-kw { color: var(--kw-color); }
 .tok-ctrl { color: var(--ctrl-color); }

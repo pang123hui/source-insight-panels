@@ -955,3 +955,267 @@ test('detectLocale maps VS Code language codes to en, zh, or ja and webview rend
   assert.match(checkHtml('zh-cn'), /<html lang="zh-CN" data-locale="zh">/);
   assert.match(checkHtml('ja'), /<html lang="ja" data-locale="ja">/);
 });
+
+test('Context Window double-click jumps to exact line or definition while ignoring non-navigable items and controls', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+
+  function makeClassList(el) {
+    return {
+      _set() {
+        return new Set(String(el._className || '').split(/\s+/).filter(Boolean));
+      },
+      _save(set) {
+        el._className = [...set].join(' ');
+      },
+      add(...names) {
+        const set = this._set();
+        for (const n of names) if (n) set.add(n);
+        this._save(set);
+      },
+      remove(...names) {
+        const set = this._set();
+        for (const n of names) set.delete(n);
+        this._save(set);
+      },
+      toggle(name, force) {
+        const set = this._set();
+        if (force === true) set.add(name);
+        else if (force === false) set.delete(name);
+        else if (set.has(name)) set.delete(name);
+        else set.add(name);
+        this._save(set);
+      },
+      contains(name) {
+        return this._set().has(name);
+      }
+    };
+  }
+
+  function matchesSelector(el, selector) {
+    if (!el || el.nodeType !== 1) return false;
+    return selector.split(',').some(part => {
+      const token = part.trim();
+      if (!token) return false;
+      if (token.startsWith('.')) return el.classList.contains(token.slice(1));
+      return el.tagName === token.toLowerCase();
+    });
+  }
+
+  function makeElement(tagName, id = '') {
+    const listeners = new Map();
+    const attrs = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: String(tagName).toLowerCase(),
+      id,
+      _className: '',
+      children: [],
+      parentElement: null,
+      style: { setProperty() {} },
+      textContent: '',
+      title: '',
+      disabled: false,
+      open: false,
+      clientWidth: 400,
+      clientHeight: 300,
+      scrollTop: 0,
+      scrollLeft: 0,
+      value: '',
+      get className() { return this._className; },
+      set className(val) { this._className = String(val || ''); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      append(...nodes) {
+        for (const child of nodes) {
+          if (child && typeof child === 'object') {
+            child.parentElement = this;
+            this.children.push(child);
+          }
+        }
+      },
+      replaceChildren(...nodes) {
+        this.children = [];
+        this.append(...nodes);
+      },
+      closest(selector) {
+        let cur = this;
+        while (cur) {
+          if (matchesSelector(cur, selector)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll() { return []; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatchEvent(rawEvent) {
+        let stopped = false;
+        const event = {
+          button: 0,
+          ...rawEvent,
+          target: rawEvent.target || this,
+          preventDefault() {},
+          stopPropagation() { stopped = true; }
+        };
+        let cur = this;
+        while (cur) {
+          const list = cur._listeners.get(event.type) || [];
+          for (const fn of list) fn.call(cur, event);
+          if (stopped) break;
+          cur = cur.parentElement;
+        }
+      },
+      _listeners: listeners
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  const ids = [
+    'splitter', 'context', 'relation', 'index-status', 'back', 'forward', 'pin',
+    'depth-1', 'depth-2', 'font-dec', 'font-reset', 'font-inc', 'rel-filter', 'refresh'
+  ];
+  const byId = new Map(ids.map(id => [id, makeElement(id === 'rel-filter' ? 'input' : 'div', id)]));
+  const panesEl = makeElement('main');
+  const windowListeners = new Map();
+  let state = {};
+  const posted = [];
+  let selectionCleared = 0;
+
+  const docMock = {
+    documentElement: { dataset: { locale: 'en' }, style: { setProperty() {} } },
+    querySelector: sel => (sel === '.panes' ? panesEl : null),
+    getElementById: id => byId.get(id) || null,
+    createElement: tag => makeElement(tag),
+    createElementNS: (_ns, tag) => makeElement(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text), parentElement: null })
+  };
+
+  const windowMock = {
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    getSelection() {
+      return { removeAllRanges() { selectionCleared += 1; } };
+    }
+  };
+
+  const sandbox = {
+    document: docMock,
+    window: windowMock,
+    acquireVsCodeApi: () => ({
+      getState: () => state,
+      setState: next => { state = next; },
+      postMessage: msg => { posted.push(JSON.parse(JSON.stringify(msg))); }
+    }),
+    requestAnimationFrame: () => 0,
+    ResizeObserver: undefined,
+    setTimeout,
+    clearTimeout,
+    console
+  };
+
+  const panelPath = path.join(__dirname, '..', 'media', 'panel.js');
+  vm.runInNewContext(fs.readFileSync(panelPath, 'utf8'), sandbox, { filename: 'media/panel.js' });
+
+  const messageHandlers = windowListeners.get('message') || [];
+  assert.equal(messageHandlers.length, 1);
+
+  messageHandlers[0]({
+    data: {
+      type: 'snapshot',
+      revision: 3,
+      status: 'ready',
+      symbol: 'tick',
+      context: {
+        items: [
+          {
+            id: 'context:0',
+            path: 'a.c',
+            line: 10,
+            kinds: ['definition'],
+            navigable: true,
+            lines: [
+              { line: 10, text: 'void tick(void) {', selected: true, highlight: [5, 9] },
+              { line: 12, text: '  return;', selected: false }
+            ]
+          },
+          {
+            id: 'context:1',
+            path: '//outside/b.c',
+            line: 5,
+            kinds: ['declaration'],
+            navigable: false,
+            lines: [
+              { line: 5, text: 'void tick(void);', selected: true, highlight: [5, 9] }
+            ]
+          }
+        ]
+      },
+      relations: { groups: {} }
+    }
+  });
+
+  posted.length = 0;
+  const ctxEl = byId.get('context');
+  const [navDetails, blockedDetails] = ctxEl.children;
+  const navSummary = navDetails.children.find(c => c.tagName === 'summary');
+  const navActions = navDetails.children.find(c => c.classList.contains('preview-actions'));
+  const navJumpBtn = navActions.children.find(c => c.tagName === 'button');
+  const navPre = navDetails.children.find(c => c.tagName === 'pre');
+  const [hitRow, otherRow] = navPre.children;
+  const hitSource = hitRow.children.find(c => c.classList.contains('source'));
+  const otherLineNo = otherRow.children.find(c => c.classList.contains('line-no'));
+  const otherSource = otherRow.children.find(c => c.classList.contains('source'));
+
+  // 1. Left double-click on non-selected code line jumps to that exact line and clears selection.
+  otherSource.dispatchEvent({ type: 'dblclick', button: 0 });
+  assert.deepEqual(posted.at(-1), { type: 'openLine', id: 'context:0', revision: 3, line: 12 });
+  assert.equal(selectionCleared, 1);
+
+  // 2. Left double-click on selected hit line jumps to definition/declaration column via open.
+  hitSource.dispatchEvent({ type: 'dblclick', button: 0 });
+  assert.deepEqual(posted.at(-1), { type: 'open', id: 'context:0', revision: 3 });
+  assert.equal(selectionCleared, 2);
+
+  // 3. Double-clicking line number does not trigger row dblclick handler; single click handles it.
+  const countBeforeLineDbl = posted.length;
+  otherLineNo.dispatchEvent({ type: 'dblclick', button: 0 });
+  assert.equal(posted.length, countBeforeLineDbl);
+
+  // 4. Right-button double-click or single click on code text must not jump.
+  otherSource.dispatchEvent({ type: 'dblclick', button: 2 });
+  otherSource.dispatchEvent({ type: 'click', button: 0 });
+  assert.equal(posted.length, countBeforeLineDbl);
+
+  // 5. Double-clicking blank area inside <pre> jumps to item; double-clicking summary/button does not.
+  navPre.dispatchEvent({ type: 'dblclick', button: 0 });
+  assert.deepEqual(posted.at(-1), { type: 'open', id: 'context:0', revision: 3 });
+  const countAfterPre = posted.length;
+  navSummary.dispatchEvent({ type: 'dblclick', button: 0 });
+  navJumpBtn.dispatchEvent({ type: 'dblclick', button: 0 });
+  assert.equal(posted.length, countAfterPre);
+
+  // 6. Double-clicking #context blank area jumps to first navigable item.
+  ctxEl.dispatchEvent({ type: 'dblclick', button: 0 });
+  assert.deepEqual(posted.at(-1), { type: 'open', id: 'context:0', revision: 3 });
+
+  // 7. Non-navigable item ignores double-click on code row and preview container.
+  const blockedPre = blockedDetails.children.find(c => c.tagName === 'pre');
+  const blockedSource = blockedPre.children[0].children.find(c => c.classList.contains('source'));
+  const countBeforeBlocked = posted.length;
+  blockedSource.dispatchEvent({ type: 'dblclick', button: 0 });
+  blockedDetails.dispatchEvent({ type: 'dblclick', button: 0 });
+  assert.equal(posted.length, countBeforeBlocked);
+});

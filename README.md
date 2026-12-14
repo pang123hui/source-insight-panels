@@ -35,7 +35,7 @@ Cursor-following **Context Window** (left) and **Relation Window** (right) insid
 - **Context Window (Left Pane)**
   - Instant definition and declaration snippet previews as your cursor moves onto C/C++ functions, variables, macros, structs, or types.
   - Full **Dark+ / Light+ C/C++ syntax highlighting** including multi-line `/* ... */` block comments across preview boundaries.
-  - Inline **Before / After** expansion (up to 120 lines), exact clickable line numbers, **Pin** toggle to freeze context during exploration, and back/forward symbol history (`←` / `→`).
+  - Inline **Before / After** expansion (up to 120 lines), exact clickable line numbers, **double-click** on source lines or preview areas to jump directly in the main editor, **Pin** toggle to freeze context during exploration, and back/forward symbol history (`←` / `→`).
 - **Relation Window (Right Pane)**
   - Faithful **Source Insight 4.0 left-to-right orthogonal tree graph** showing callers (`incoming`), callees (`outgoing`), references, and C++ inheritance (`supertypes` / `subtypes`).
   - **Multi-line occurrence cards**: multiple call or reference sites inside the same function stack as `1. line XXX`, `2. line YYY`, each independently clickable with an active `»` marker.

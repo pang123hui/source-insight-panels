@@ -59,6 +59,8 @@ const I18N = {
     expandAfterTitle: 'Expand following lines of context',
     openSource: 'Open Source',
     jumpLineTitle: l => 'Jump to line ' + l,
+    dblClickJumpLineTitle: l => 'Double-click to jump to line ' + l,
+    dblClickJumpTitle: loc => 'Double-click to jump to ' + loc,
     previewClipped: 'Showing source snippet; expand context or open source to view more.',
     previewFallback: 'Source preview unavailable; location can still be opened.',
     limitedDefs: 'Showing a subset of definitions and declarations.',
@@ -114,6 +116,8 @@ const I18N = {
     expandAfterTitle: '向下展开更多源码上下文',
     openSource: '打开源码',
     jumpLineTitle: l => '跳转到第 ' + l + ' 行',
+    dblClickJumpLineTitle: l => '双击跳转到第 ' + l + ' 行',
+    dblClickJumpTitle: loc => '双击跳转到 ' + loc,
     previewClipped: '仅显示源码片段；可展开后文或打开源码查看完整内容。',
     previewFallback: '源码不可预览，仍可打开位置。',
     limitedDefs: '显示部分定义和声明结果。',
@@ -169,6 +173,8 @@ const I18N = {
     expandAfterTitle: '後のコンテキスト行を展開',
     openSource: 'ソースを開く',
     jumpLineTitle: l => l + ' 行目へ移動',
+    dblClickJumpLineTitle: l => 'ダブルクリックで ' + l + ' 行目へ移動',
+    dblClickJumpTitle: loc => 'ダブルクリックで ' + loc + ' へ移動',
     previewClipped: 'スニペットを表示中です。展開または「ソースを開く」で全文を確認できます。',
     previewFallback: 'プレビューを表示できませんが、位置を開くことはできます。',
     limitedDefs: '定義・宣言の一部のみを表示しています。',
@@ -336,7 +342,18 @@ function node(tag, text, className) {
   if (className) el.className = className;
   return el;
 }
-function message(target, text) { target.append(node('p', text, 'status')); }
+function message(target, text) {
+  const el = node('p', text, 'status');
+  target.append(el);
+  return el;
+}
+function clearWebviewSelection() {
+  try {
+    window.getSelection?.()?.removeAllRanges?.();
+  } catch {
+    // Ignore environments without Selection API.
+  }
+}
 function jump(id, revision) { host.postMessage({ type: 'open', id, revision }); }
 function jumpLine(id, revision, line) { host.postMessage({ type: 'openLine', id, revision, line }); }
 function expandItem(id, revision, direction) { host.postMessage({ type: 'expandContext', id, revision, direction }); }
@@ -551,9 +568,19 @@ function drawContext() {
   }
   const revision = snapshot.revision;
   result.items.forEach((item, index) => {
+    const isNavigable = item.navigable !== false;
     const details = node('details', null, 'preview');
     details.open = index === 0 || (index < 2 && item.kinds.includes('declaration') &&
       !result.items[0].kinds.includes('declaration'));
+    if (isNavigable) {
+      details.addEventListener('dblclick', event => {
+        if (event.button != null && event.button !== 0) return;
+        if (event.target?.closest?.('button, summary, .line-no, .code-row')) return;
+        event.stopPropagation();
+        clearWebviewSelection();
+        jump(item.id, revision);
+      });
+    }
     const summary = node('summary');
     for (const kind of item.kinds) summary.append(node('span', BADGES[kind], 'badge'));
     summary.append(node('span', item.path + ':' + item.line, 'summary-path'));
@@ -581,13 +608,23 @@ function drawContext() {
 
     if (item.lines) {
       const pre = node('pre', null, 'code');
+      if (isNavigable) pre.title = T.dblClickJumpTitle(item.path + ':' + item.line);
       const lexState = { inBlockComment: Boolean(item.startsInBlockComment) };
       for (const line of item.lines) {
-        const row = node('span', null, 'code-row' + (line.selected ? ' hit' : ''));
-        const lineNo = node('span', line.line, 'line-no' + (item.navigable !== false ? ' clickable' : ''));
-        if (item.navigable !== false) {
+        const row = node('span', null, 'code-row' + (line.selected ? ' hit' : '') + (isNavigable ? ' navigable' : ''));
+        const lineNo = node('span', line.line, 'line-no' + (isNavigable ? ' clickable' : ''));
+        if (isNavigable) {
           lineNo.title = T.jumpLineTitle(line.line);
           lineNo.addEventListener('click', () => jumpLine(item.id, revision, line.line));
+          row.title = T.dblClickJumpLineTitle(line.line);
+          row.addEventListener('dblclick', event => {
+            if (event.button != null && event.button !== 0) return;
+            if (event.target?.closest?.('.line-no')) return;
+            event.stopPropagation();
+            clearWebviewSelection();
+            if (line.selected) jump(item.id, revision);
+            else jumpLine(item.id, revision, line.line);
+          });
         }
         const source = node('span', null, 'source');
         renderCodeLine(source, line.text, line.highlight, lexState);
@@ -597,7 +634,8 @@ function drawContext() {
       details.append(pre);
       if (item.clipped) details.append(node('p', T.previewClipped, 'status hint'));
     } else {
-      message(details, PREVIEW_STATES[item.previewState] || STATUS[item.previewState] || T.previewFallback);
+      const fallback = message(details, PREVIEW_STATES[item.previewState] || STATUS[item.previewState] || T.previewFallback);
+      if (isNavigable) fallback.title = T.dblClickJumpTitle(item.path + ':' + item.line);
     }
     context.append(details);
   });
@@ -1068,6 +1106,16 @@ if (filterInput) {
 document.getElementById('refresh').addEventListener('click', () => host.postMessage({ type: 'refresh' }));
 if (indexStatusButton) indexStatusButton.addEventListener('click', () => host.postMessage({ type: 'rebuildIndex' }));
 if (pinButton) pinButton.addEventListener('click', () => host.postMessage({ type: 'togglePin' }));
+if (context) {
+  context.addEventListener('dblclick', event => {
+    if (event.button != null && event.button !== 0) return;
+    if (event.target !== context) return;
+    const firstNavigable = snapshot.context?.items?.find(item => item.navigable !== false);
+    if (!firstNavigable) return;
+    clearWebviewSelection();
+    jump(firstNavigable.id, snapshot.revision);
+  });
+}
 if (backButton) backButton.addEventListener('click', () => host.postMessage({ type: 'history', direction: 'back' }));
 if (forwardButton) forwardButton.addEventListener('click', () => host.postMessage({ type: 'history', direction: 'forward' }));
 
