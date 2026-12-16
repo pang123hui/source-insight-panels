@@ -207,7 +207,7 @@ function isSelectedSymbol(value, symbol) {
 }
 
 function createModel(vscode, options = {}) {
-  const indexer = options.indexer;
+  const getIndexer = typeof options.getIndexer === 'function' ? options.getIndexer : () => options.indexer;
   const query = createQueryRunner(
     vscode.commands.executeCommand.bind(vscode.commands),
     options.timeout,
@@ -228,7 +228,8 @@ function createModel(vscode, options = {}) {
     relationsCache.clear();
   }
   function cacheKey(request) {
-    const idxVer = indexer ? indexer.getVersion() : 0;
+    const idx = getIndexer();
+    const idxVer = idx ? idx.getVersion() : 0;
     const depth = request.depth === 2 ? 2 : 1;
     return request.key + '@' + cacheEpoch + ':' + idxVer + ':d' + depth;
   }
@@ -299,8 +300,9 @@ function createModel(vscode, options = {}) {
   async function fastContext(request, current = () => true) {
     const cached = contextCache.get(cacheKey(request));
     if (cached) return { ...cached, cached: true };
-    if (!indexer || !current()) return null;
-    return indexer.lookupContext(request, (loc, req, cur) => preview(loc, req, cur), current);
+    const idx = getIndexer();
+    if (!idx || !current()) return null;
+    return idx.lookupContext(request, (loc, req, cur) => preview(loc, req, cur), current);
   }
 
   async function context(request, current = () => true) {
@@ -334,8 +336,9 @@ function createModel(vscode, options = {}) {
     }
     const providers = Object.fromEntries(parts.map(([kind, part]) => [kind, part.state]));
     let finalResult = { items, limited, providers, source: 'lsp' };
-    if (indexer && current() && items.length === 0) {
-      const idxResult = await indexer.lookupContext(request, (loc, req, cur) => preview(loc, req, cur), current);
+    const idx = getIndexer();
+    if (idx && current() && items.length === 0) {
+      const idxResult = await idx.lookupContext(request, (loc, req, cur) => preview(loc, req, cur), current);
       if (idxResult && idxResult.items.length > 0) {
         finalResult = { ...idxResult, providers, source: 'index' };
       }
@@ -581,14 +584,18 @@ function createModel(vscode, options = {}) {
           } else if (key === 'references') {
             const idxScopeChildren = new Map();
             for (const r of idx.items) {
-              if (r.scopeChildren?.length && r.scope) idxScopeChildren.set(r.scope, r.scopeChildren);
+              if (r.scopeChildren?.length && r.scope) {
+                idxScopeChildren.set((r.path || '') + '::' + r.scope, r.scopeChildren);
+              }
             }
             if (idxScopeChildren.size) {
               const assigned = new Set();
               for (const r of lsp.items) {
-                if (r.scope && !assigned.has(r.scopeKey || r.scope) && idxScopeChildren.has(r.scope)) {
-                  r.scopeChildren = idxScopeChildren.get(r.scope);
-                  assigned.add(r.scopeKey || r.scope);
+                const scopeId = (r.path || '') + '::' + r.scope;
+                const assignKey = r.scopeKey || scopeId;
+                if (r.scope && !assigned.has(assignKey) && idxScopeChildren.has(scopeId)) {
+                  r.scopeChildren = idxScopeChildren.get(scopeId);
+                  assigned.add(assignKey);
                   usedIndex = true;
                 }
               }
@@ -609,9 +616,10 @@ function createModel(vscode, options = {}) {
   async function fastRelations(request, current = () => true) {
     const cached = relationsCache.get(cacheKey(request));
     if (cached) return { ...cached, cached: true };
-    if (!indexer || !current()) return null;
+    const idx = getIndexer();
+    if (!idx || !current()) return null;
     const depth = request.depth === 2 ? 2 : 1;
-    return indexer.lookupRelations(request, depth);
+    return idx.lookupRelations(request, depth);
   }
 
   async function relations(request, current = () => true, options = {}) {
@@ -662,7 +670,8 @@ function createModel(vscode, options = {}) {
       supertypes: supertypesGroup,
       subtypes: subtypesGroup
     };
-    const idxResult = indexer && current() ? indexer.lookupRelations(request, depth) : null;
+    const idx = getIndexer();
+    const idxResult = idx && current() ? idx.lookupRelations(request, depth) : null;
     const { groups, source } = mergeRelationGroups(lspGroups, idxResult?.groups);
     const result = {
       name: calls.name || types.name || request.symbol,

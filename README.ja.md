@@ -39,8 +39,8 @@ VS Code の下部パネルでカーソルに追従する **Context Window（左�
 - **Relation Window（右ペイン）**
   - **Source Insight 4.0 スタイルの左→右直交ツリー**で呼び出し元・呼び出し先・参照・C++ 継承関係を表示。
   - **複数行参照カード**：同一関数内の複数箇所の呼び出し／参照を `1. line XXX`、`2. line YYY` として縦に並べ、各行から直接ジャンプ（選択行に `»` マーク表示）。
-  - **クリックジャンプ時の状態保持**：カードや行をクリックしてエディター側へジャンプしても Relation Window やスクロール位置はリセットされず、連続調査が可能です。
-  - **1階層 / 2階層 切り替え**およびノード・ファイル名によるリアルタイム絞り込みに対応。
+  - **状態保持ジャンプ＆ダブルクリック深掘り**：カードや行をクリックしてエディター側へジャンプしても Relation Window とスクロール位置は維持され、呼び出し／継承カード見出しのダブルクリックでそのシンボルを新しいルートとして再展開できます（`←` / `→` 履歴に記録）。
+  - **1階層 / 2階層 切り替え＆カテゴリ絞り込み**：固定ヘッダーのカテゴリフィルター（すべて / 呼び出し元 / 呼び出し先 / 参照 / 継承）および 2 階層目を含むテキスト絞り込みに対応。
 - **ハイブリッド事前インデックス & LRU キャッシュ**
   - バックグラウンドでワークスペースの C/C++ ファイルをインデックス化し（`sourceInsightPanels.preIndex`）、64 件のメモリ LRU キャッシュと組み合わせて 40 ms で初期応答を返します。
 - **3 言語対応 & カスタマイズ**
@@ -52,10 +52,10 @@ VS Code の下部パネルでカーソルに追従する **Context Window（左�
 ## インストール
 
 ### 方法 1: VSIX からインストール（推奨）
-1. [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) から `source-insight-panels-1.0.1.vsix` をダウンロードします。
+1. [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) から `source-insight-panels-1.1.0.vsix` をダウンロードします。
 2. VS Code の拡張機能ビュー右上 `...` → **VSIX からのインストール…**、または以下のコマンドを実行します：
    ```bash
-   code --install-extension source-insight-panels-1.0.1.vsix
+   code --install-extension source-insight-panels-1.1.0.vsix
    ```
 
 ### 方法 2: ソースからビルド
@@ -66,7 +66,7 @@ cd source-insight-panels
 npm run check
 npm test
 npm run pack
-code --install-extension dist/source-insight-panels-1.0.1.vsix --force
+code --install-extension dist/source-insight-panels-1.1.0.vsix --force
 ```
 
 ---

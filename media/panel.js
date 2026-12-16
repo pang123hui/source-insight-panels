@@ -73,7 +73,11 @@ const I18N = {
     noMatchingFilter: q => 'No relation nodes matching “' + q + '”.',
     noDrawableRelations: s => 'No drawable relations (' + s + ').',
     graphAria: n => n + ' · Relation Graph',
-    jumpCardAria: t => t + ', jump to function location',
+    filterAll: 'All',
+    filterTypes: 'Types',
+    drillHint: 'Double-click header to drill down',
+    jumpSingleAria: (sub, title, p, ln) => sub + ': ' + title + ', ' + p + ':' + ln,
+    jumpCardAria: t => t + ', click to jump, double-click to drill down',
     jumpCardLineAria: (t, l) => t + ' line ' + l,
     idleRelation: 'Waiting for symbol.',
     queryingRelation: sym => 'Querying relations for ' + sym + '…',
@@ -130,7 +134,11 @@ const I18N = {
     noMatchingFilter: q => '无匹配“' + q + '”的关系节点。',
     noDrawableRelations: s => '没有可绘制的关系（' + s + '）。',
     graphAria: n => n + ' · 关系图',
-    jumpCardAria: t => t + '，跳转到函数位置',
+    filterAll: '全部',
+    filterTypes: '继承',
+    drillHint: '双击标题下钻分析',
+    jumpSingleAria: (sub, title, p, ln) => sub + '：' + title + '，' + p + ':' + ln,
+    jumpCardAria: t => t + '，单击跳转，双击下钻',
     jumpCardLineAria: (t, l) => t + ' 第 ' + l + ' 行',
     idleRelation: '等待符号。',
     queryingRelation: sym => '正在查询 ' + sym + ' 的关系…',
@@ -187,7 +195,11 @@ const I18N = {
     noMatchingFilter: q => '「' + q + '」に一致するノードはありません。',
     noDrawableRelations: s => '描画可能な関係がありません（' + s + '）。',
     graphAria: n => n + ' · リレーション図',
-    jumpCardAria: t => t + ' の関数位置へ移動',
+    filterAll: 'すべて',
+    filterTypes: '継承',
+    drillHint: '見出しダブルクリックで深掘り',
+    jumpSingleAria: (sub, title, p, ln) => sub + '：' + title + '、' + p + ':' + ln,
+    jumpCardAria: t => t + '（クリックで移動、ダブルクリックで深掘り）',
     jumpCardLineAria: (t, l) => t + ' ' + l + ' 行目',
     idleRelation: 'シンボル待機中。',
     queryingRelation: sym => sym + ' の関係を検索中…',
@@ -247,6 +259,7 @@ let snapshot = { revision: -1 };
 let contextCache;
 let relationCache;
 let filterText = '';
+let activeGroupFilter = 'all';
 let selectedJumpId = '';
 
 function metrics() {
@@ -355,6 +368,7 @@ function clearWebviewSelection() {
   }
 }
 function jump(id, revision) { host.postMessage({ type: 'open', id, revision }); }
+function drillDown(id, revision) { host.postMessage({ type: 'drillDown', id, revision }); }
 function jumpLine(id, revision, line) { host.postMessage({ type: 'openLine', id, revision, line }); }
 function expandItem(id, revision, direction) { host.postMessage({ type: 'expandContext', id, revision, direction }); }
 
@@ -698,9 +712,23 @@ function toCardFromCallOrType(key, item, isChild = false) {
   };
 }
 
+function filterHierarchyItems(items, query, childField) {
+  if (!query) return items;
+  const matched = [];
+  for (const item of items) {
+    if (matchesFilter(item, query)) {
+      matched.push(item);
+    } else if (Array.isArray(item[childField]) && item[childField].length) {
+      const subMatches = item[childField].filter(ch => matchesFilter(ch, query));
+      if (subMatches.length) matched.push({ ...item, [childField]: subMatches });
+    }
+  }
+  return matched;
+}
+
 function buildCardsForGroup(key, items, query) {
   if (key === 'references') {
-    const filtered = query ? items.filter(item => matchesFilter(item, query)) : items;
+    const filtered = filterHierarchyItems(items, query, 'scopeChildren');
     const byScope = new Map();
     const result = [];
     for (const item of filtered) {
@@ -759,7 +787,7 @@ function buildCardsForGroup(key, items, query) {
     return result;
   }
 
-  const filtered = query ? items.filter(item => matchesFilter(item, query)) : items;
+  const filtered = filterHierarchyItems(items, query, 'children');
   return filtered.map(item => toCardFromCallOrType(key, item, false));
 }
 
@@ -782,16 +810,17 @@ function drawGraph(result) {
     buildCardsForGroup(key, result.groups[key]?.items || [], q)
   ]));
 
-  // Deduplicate references whose enclosing function already appears in incoming calls.
+  // Deduplicate references whose enclosing function (in the same file) already appears in incoming calls.
   if (cardsByGroup.incoming.length && cardsByGroup.references.length) {
     const incomingByBase = new Map();
     for (const card of cardsByGroup.incoming) {
       const base = baseFnName(card.title);
-      if (base && !incomingByBase.has(base)) incomingByBase.set(base, card);
+      const key = (card.path || '') + '::' + base;
+      if (base && !incomingByBase.has(key)) incomingByBase.set(key, card);
     }
     cardsByGroup.references = cardsByGroup.references.filter(refCard => {
       const base = baseFnName(refCard.title);
-      const match = base && incomingByBase.get(base);
+      const match = base && incomingByBase.get((refCard.path || '') + '::' + base);
       if (!match) return true;
       if ((!match.lines || match.lines.length < 2) && refCard.lines && refCard.lines.length >= 2) {
         match.lines = refCard.lines;
@@ -803,8 +832,43 @@ function drawGraph(result) {
     });
   }
 
-  const orderedKeys = ['incoming', 'outgoing', 'references', 'supertypes', 'subtypes'];
-  const allCards = orderedKeys.flatMap(k => cardsByGroup[k]);
+  const categoryCounts = [
+    { key: 'incoming', label: GROUPS.incoming, count: cardsByGroup.incoming.length },
+    { key: 'outgoing', label: GROUPS.outgoing, count: cardsByGroup.outgoing.length },
+    { key: 'references', label: GROUPS.references, count: cardsByGroup.references.length },
+    { key: 'types', label: T.filterTypes, count: cardsByGroup.supertypes.length + cardsByGroup.subtypes.length }
+  ];
+  const nonEmptyCategories = categoryCounts.filter(c => c.count > 0);
+  if (activeGroupFilter !== 'all' && !nonEmptyCategories.some(c => c.key === activeGroupFilter)) {
+    activeGroupFilter = 'all';
+  }
+  if (nonEmptyCategories.length >= 2) {
+    const bar = node('div', null, 'group-filters');
+    const totalCount = nonEmptyCategories.reduce((sum, c) => sum + c.count, 0);
+    const chipItems = [{ key: 'all', label: T.filterAll, count: totalCount }, ...nonEmptyCategories];
+    for (const chip of chipItems) {
+      const btn = node('button', chip.label + ' ' + chip.count, 'group-chip');
+      btn.type = 'button';
+      btn.setAttribute('aria-pressed', String(activeGroupFilter === chip.key));
+      btn.addEventListener('click', () => {
+        activeGroupFilter = chip.key;
+        drawRelation();
+      });
+      bar.append(btn);
+    }
+    head.append(bar);
+  }
+
+  const effectiveKeys = activeGroupFilter === 'incoming'
+    ? ['incoming']
+    : activeGroupFilter === 'outgoing'
+      ? ['outgoing']
+      : activeGroupFilter === 'references'
+        ? ['references']
+        : activeGroupFilter === 'types'
+          ? ['supertypes', 'subtypes']
+          : ['incoming', 'outgoing', 'references', 'supertypes', 'subtypes'];
+  const allCards = effectiveKeys.flatMap(k => cardsByGroup[k]);
 
   if (!allCards.length) {
     const emptyMsg = q
@@ -906,6 +970,15 @@ function drawGraph(result) {
     }
   }
 
+  function attachDrillHandler(el, id, revision) {
+    el.addEventListener('dblclick', event => {
+      if (event.button != null && event.button !== 0) return;
+      event.stopPropagation();
+      clearWebviewSelection();
+      drillDown(id, revision);
+    });
+  }
+
   function renderCard(x, topY, width, card, isRoot = false) {
     const h = isRoot ? m.singleH : cardHeight(card, m);
     const gClass = (isRoot ? 'graph-root' : 'graph-card ' + card.kindClass + (selectedJumpId === card.jumpId ? ' active' : '')).trim();
@@ -914,6 +987,7 @@ function drawGraph(result) {
     const textOffsetX = 12 + m.iconSize;
     const maxChars = Math.max(10, Math.floor((width - textOffsetX - 6) / m.titleCharW));
     const revision = snapshot.revision;
+    const canDrill = !isRoot && card.key !== 'references';
 
     if (isRoot || !card.lines || card.lines.length < 2) {
       const iconY = topY + Math.round((h - m.iconSize) / 2);
@@ -923,19 +997,21 @@ function drawGraph(result) {
       t.textContent = shortLabel(card.title, maxChars);
       g.append(t);
       const tip = svgNode('title', {});
-      tip.textContent = card.title + (card.path ? '\n' + card.path + ':' + card.line : '') + (card.snippet ? '\n' + card.snippet : '');
+      tip.textContent = card.title + (card.path ? '\n' + card.path + ':' + card.line : '') +
+        (card.snippet ? '\n' + card.snippet : '') + (canDrill ? '\n' + T.drillHint : '');
       g.append(tip);
       if (!isRoot && card.navigable) {
         g.classList.add('card-header');
         g.setAttribute('data-jump-id', card.jumpId);
         g.setAttribute('tabindex', '0');
         g.setAttribute('role', 'button');
-        g.setAttribute('aria-label', card.subtitle + '：' + card.title + '，' + card.path + ':' + card.line);
+        g.setAttribute('aria-label', T.jumpSingleAria(card.subtitle, card.title, card.path, card.line));
         const activate = () => {
           selectJumpNode(card.jumpId);
           jump(card.jumpId, revision);
         };
         g.addEventListener('click', activate);
+        if (canDrill) attachDrillHandler(g, card.id, revision);
         g.addEventListener('keydown', e => {
           if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); }
         });
@@ -951,7 +1027,7 @@ function drawGraph(result) {
     t.textContent = shortLabel(card.title, maxChars);
     hdr.append(t);
     const hdrTip = svgNode('title', {});
-    hdrTip.textContent = card.title + '\n' + card.path + ':' + card.line;
+    hdrTip.textContent = card.title + '\n' + card.path + ':' + card.line + (canDrill ? '\n' + T.drillHint : '');
     hdr.append(hdrTip);
     if (card.navigable) {
       hdr.setAttribute('data-jump-id', card.id);
@@ -963,6 +1039,7 @@ function drawGraph(result) {
         jump(card.id, revision);
       };
       hdr.addEventListener('click', activateHdr);
+      if (canDrill) attachDrillHandler(hdr, card.id, revision);
       hdr.addEventListener('keydown', e => {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateHdr(); }
       });
@@ -1134,6 +1211,7 @@ window.addEventListener('message', event => {
   const newSymbol = incoming.revision !== snapshot.revision;
   if (newSymbol) {
     filterText = '';
+    activeGroupFilter = 'all';
     selectedJumpId = '';
     if (filterInput) filterInput.value = '';
   }

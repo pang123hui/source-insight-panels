@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createModel, createQueryRunner, locationOf, isSelectedSymbol, computeBlockCommentState } = require('../src/model');
 const { createRefresh } = require('../src/refresh');
-const { caretRequest, clampFontSize, createAutoOpener, createProvider, detectLocale } = require('../src/extension');
+const { activate, caretRequest, clampFontSize, createAutoOpener, createProvider, detectLocale } = require('../src/extension');
 const { createWorkspaceIndexer, parseSource } = require('../src/indexer');
 
 function uri(path, scheme = 'file') { return { scheme, path, toString: () => scheme + ':' + path }; }
@@ -1218,4 +1218,449 @@ test('Context Window double-click jumps to exact line or definition while ignori
   blockedSource.dispatchEvent({ type: 'dblclick', button: 0 });
   blockedDetails.dispatchEvent({ type: 'dblclick', button: 0 });
   assert.equal(posted.length, countBeforeBlocked);
+});
+
+test('incremental indexer updates maps per file, deduplicates lineSnippets, and syncs fs.stat mtime/size', async () => {
+  const fullDoc = (u, lines) => ({
+    ...document(u, 'c', lines),
+    getText: () => lines.join('\n')
+  });
+  let linesA = [
+    'static void helper_old(void) {}',
+    'void worker_fn(void) {',
+    '  helper_old();',
+    '} // 中文注释'
+  ];
+  const linesB = [
+    'void keep_fn(void) {',
+    '  target_sym();',
+    '}'
+  ];
+  const docA = fullDoc(a, linesA);
+  const docB = fullDoc(c, linesB);
+  let writtenCache = null;
+  const vs = {
+    workspace: {
+      textDocuments: [docA, docB],
+      findFiles: async () => [a, c],
+      asRelativePath: u => u.path.replace(/^\/root\//, ''),
+      fs: {
+        stat: async u => (u.toString() === a.toString()
+          ? { mtime: 777777, size: Buffer.byteLength(linesA.join('\n'), 'utf8') }
+          : { mtime: 1000, size: linesB.join('\n').length }),
+        readFile: async u => {
+          if (u.toString() === a.toString()) return Buffer.from(linesA.join('\n'), 'utf8');
+          if (u.toString() === c.toString()) return Buffer.from(linesB.join('\n'), 'utf8');
+          throw new Error('cache miss');
+        },
+        createDirectory: async () => {},
+        writeFile: async (_u, data) => { writtenCache = JSON.parse(Buffer.from(data).toString('utf8')); }
+      }
+    },
+    Uri: { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) }
+  };
+  const indexer = createWorkspaceIndexer(vs, { storageUri: uri('/cache') });
+  indexer.start();
+  await until(() => indexer.getStatus().state === 'ready', 'initial index ready');
+  assert.ok(indexer.lookupRelations(request(a, 'helper_old', 'c')));
+
+  // Update docA with UTF-8 multi-byte comment and single-line caller function
+  linesA = [
+    'static void helper_new(void) {}',
+    'void worker_fn(void) { helper_new(); } // 更新中文长度'
+  ];
+  const editedDocA = fullDoc(a, linesA);
+  docA.getText = editedDocA.getText;
+  docA.lineAt = editedDocA.lineAt;
+  docA.lineCount = editedDocA.lineCount;
+  indexer.updateDocument(docA);
+
+  assert.equal(indexer.lookupRelations(request(a, 'helper_old', 'c')), null);
+  const newRel = indexer.lookupRelations(request(a, 'helper_new', 'c'));
+  assert.equal(newRel.groups.incoming.items[0].name, 'worker_fn');
+  assert.equal(newRel.groups.incoming.items[0].occurrences[0].snippet, 'void worker_fn(void) { helper_new(); } // 更新中文长度');
+  assert.ok(indexer.lookupRelations(request(c, 'target_sym', 'c')), 'unrelated file must remain indexed');
+
+  // parseSource omits redundant snippet field on refs/calls and keeps lineSnippets table
+  const parsed = parseSource(linesA.join('\n'), 'a.c');
+  assert.equal(parsed.calls[0].snippet, undefined);
+  assert.equal(parsed.refs[0].snippet, undefined);
+  assert.equal(parsed.lineSnippets[1], 'void worker_fn(void) { helper_new(); } // 更新中文长度');
+
+  // Remove docB and dispose after async fs.stat resolves to flush pending cache save
+  await tick(10);
+  indexer.removeUri(c);
+  assert.equal(indexer.lookupRelations(request(c, 'target_sym', 'c')), null);
+  indexer.dispose();
+  await tick(30);
+  assert.ok(writtenCache && writtenCache.version === 2);
+  assert.equal(writtenCache.files[a.toString()].mtime, 777777);
+  assert.equal(writtenCache.files[a.toString()].size, Buffer.byteLength(linesA.join('\n'), 'utf8'));
+});
+
+test('non-C/C++ edits do not invalidate model cache and same-named static functions stay isolated by path', async () => {
+  const inbound = emitter(), visible = emitter(), dispose = emitter(), active = emitter(),
+    selection = emitter(), change = emitter(), close = emitter();
+  const docC = document(c, 'c', ['void tick(void) {}']);
+  const docMd = document(uri('/root/notes.md'), 'markdown', ['# Notes']);
+  let invalidations = 0;
+  const vs = host({}, [docC, docMd]);
+  vs.Uri = { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) };
+  vs.ViewColumn = { Active: -1 };
+  vs.workspace.onDidChangeTextDocument = change.on;
+  vs.workspace.onDidCloseTextDocument = close.on;
+  vs.window = {
+    activeTextEditor: { document: docC, viewColumn: 1, selection: { active: pos(0, 6) } },
+    onDidChangeTextEditorSelection: selection.on,
+    onDidChangeActiveTextEditor: active.on
+  };
+  const view = {
+    visible: true,
+    onDidChangeVisibility: visible.on,
+    onDidDispose: dispose.on,
+    webview: { onDidReceiveMessage: inbound.on, asWebviewUri: u => u.path, cspSource: 'csp', postMessage: async () => {} }
+  };
+  createProvider(vs, uri('/ext'), {
+    context: async () => ({ items: [] }),
+    relations: async () => ({ groups: {} }),
+    invalidateCache: () => { invalidations += 1; }
+  }).resolveWebviewView(view);
+  await inbound.fire({ type: 'ready' });
+  await change.fire({ document: docMd, contentChanges: [{ text: 'x' }] });
+  assert.equal(invalidations, 0);
+  await change.fire({ document: docC, contentChanges: [{ text: ' ' }] });
+  assert.equal(invalidations, 1);
+  await dispose.fire();
+
+  // Same-named static function in two different files must not merge or overwrite scopeChildren
+  const sameA = uri('/root/same_a.c');
+  const sameB = uri('/root/same_b.c');
+  const docSameA = document(sameA, 'c', ['static void init(void) { g_flag = 1; }', 'void caller_a(void) { init(); }']);
+  const docSameB = document(sameB, 'c', ['static void init(void) { g_flag = 2; }', 'void caller_b(void) { init(); }']);
+  const idx = {
+    getVersion: () => 1,
+    lookupRelations: () => ({
+      groups: {
+        incoming: { state: 'ok', items: [] },
+        outgoing: { state: 'ok', items: [] },
+        references: {
+          state: 'ok',
+          items: [
+            { location: location(sameA, 0, 26), path: '/root/same_a.c', scope: 'init', scopeKey: 'a',
+              scopeChildren: [{ location: location(sameA, 1, 5), name: 'caller_a', path: '/root/same_a.c', navigable: true }] },
+            { location: location(sameB, 0, 26), path: '/root/same_b.c', scope: 'init', scopeKey: 'b',
+              scopeChildren: [{ location: location(sameB, 1, 5), name: 'caller_b', path: '/root/same_b.c', navigable: true }] }
+          ]
+        },
+        supertypes: { state: 'ok', items: [] },
+        subtypes: { state: 'ok', items: [] }
+      }
+    })
+  };
+  const x = host({
+    'vscode.executeReferenceProvider': [location(sameA, 0, 26), location(sameB, 0, 26),
+      location(sameA, 0, 28), location(sameB, 0, 28)],
+    'vscode.executeDocumentSymbolProvider': u => u.toString() === sameA.toString()
+      ? [{ name: 'init', kind: 11, range: range(0, 0, 0, 38) }]
+      : [{ name: 'init', kind: 11, range: range(0, 0, 0, 38) }]
+  }, [docSameA, docSameB]);
+  // Give each file >= 2 refs so referenceGroups inspects both files
+  x.workspace.textDocuments = [docSameA, docSameB];
+  const rel = await createModel(x, { indexer: idx }).relations({ ...request(sameA, 'g_flag', 'c'), depth: 2 });
+  const refA = rel.groups.references.items.find(r => r.path === '/root/same_a.c');
+  const refB = rel.groups.references.items.find(r => r.path === '/root/same_b.c');
+  assert.equal(refA.scopeChildren[0].name, 'caller_a');
+  assert.equal(refB.scopeChildren[0].name, 'caller_b');
+});
+
+test('provider drillDown validates opaque ID, re-roots panels, clears jump guard, and pushes history', async () => {
+  const messages = [];
+  const opened = [];
+  const inbound = emitter(), visible = emitter(), dispose = emitter(), active = emitter(),
+    selection = emitter(), change = emitter(), close = emitter();
+  const docC = document(c, 'c', ['void root(void) {}']);
+  const docA = document(a, 'c', ['// 0', 'void caller_fn(void) { root(); }']);
+  const vs = host({}, [docC, docA]);
+  vs.Uri = { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) };
+  vs.ViewColumn = { Active: -1 };
+  vs.workspace.openTextDocument = async u => (u.toString() === docA.uri.toString() ? docA : docC);
+  vs.workspace.onDidChangeTextDocument = change.on;
+  vs.workspace.onDidCloseTextDocument = close.on;
+  vs.window = {
+    activeTextEditor: { document: docC, viewColumn: 1, selection: { active: pos(0, 6) } },
+    onDidChangeTextEditorSelection: selection.on,
+    onDidChangeActiveTextEditor: active.on,
+    showTextDocument: async (d, opts) => { opened.push([d.uri.path, opts.selection]); },
+    showWarningMessage: msg => assert.fail('Unexpected warning: ' + msg)
+  };
+  const view = {
+    visible: true,
+    onDidChangeVisibility: visible.on,
+    onDidDispose: dispose.on,
+    webview: { onDidReceiveMessage: inbound.on, asWebviewUri: u => u.path, cspSource: 'csp', postMessage: async m => messages.push(m) }
+  };
+  const mockModel = {
+    context: async req => ({ items: [{ location: location(req.uri, req.position.line, req.position.character), path: req.uri.path, kinds: ['definition'], navigable: true }] }),
+    relations: async req => ({
+      name: req.symbol,
+      groups: req.symbol === 'root' ? {
+        incoming: { state: 'ok', limited: false, items: [{ location: location(a, 1, 5), name: 'caller_fn', navigable: true, path: a.path }] }
+      } : { incoming: { state: 'ok', limited: false, items: [] } }
+    })
+  };
+  createProvider(vs, uri('/ext'), mockModel).resolveWebviewView(view);
+  await inbound.fire({ type: 'ready' });
+  await until(() => messages.some(m => m.status === 'ready' && m.symbol === 'root'), 'initial root ready');
+  const rev = messages.at(-1).revision;
+
+  // Reject stale revision or unknown ID
+  await inbound.fire({ type: 'drillDown', revision: rev - 1, id: 'incoming:0' });
+  await inbound.fire({ type: 'drillDown', revision: rev, id: '../evil' });
+  await tick(60);
+  assert.equal(messages.at(-1).symbol, 'root');
+
+  // First click open sets relationJumpGuard; then drillDown overrides guard and re-roots to caller_fn
+  await inbound.fire({ type: 'open', revision: rev, id: 'incoming:0' });
+  await inbound.fire({ type: 'drillDown', revision: rev, id: 'incoming:0' });
+  await until(() => messages.some(m => m.status === 'ready' && m.symbol === 'caller_fn'), 'drilled down to caller_fn');
+  const drilled = messages.at(-1);
+  assert.equal(drilled.symbol, 'caller_fn');
+  assert.equal(drilled.canBack, true);
+
+  // History back returns cleanly to root
+  await inbound.fire({ type: 'history', direction: 'back' });
+  await until(() => messages.filter(m => m.symbol === 'root' && m.status === 'ready').length >= 2, 'history back to root');
+  await dispose.fire();
+});
+
+test('Relation Window renders group filter chips, filters 2-level children, and posts drillDown only on call/type headers', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+
+  function makeClassList(el) {
+    return {
+      _set: () => new Set(String(el._className || '').split(/\s+/).filter(Boolean)),
+      _save: set => { el._className = [...set].join(' '); },
+      add(...names) { const s = this._set(); names.forEach(n => n && s.add(n)); this._save(s); },
+      remove(...names) { const s = this._set(); names.forEach(n => s.delete(n)); this._save(s); },
+      toggle(n, f) { const s = this._set(); if (f === true) s.add(n); else if (f === false) s.delete(n); else s.has(n) ? s.delete(n) : s.add(n); this._save(s); },
+      contains(n) { return this._set().has(n); }
+    };
+  }
+  function makeElement(tagName, id = '') {
+    const listeners = new Map(), attrs = new Map();
+    const el = {
+      nodeType: 1, tagName: String(tagName).toLowerCase(), id, _className: '', children: [], parentElement: null,
+      style: { setProperty() {} }, textContent: '', title: '', disabled: false, clientWidth: 640, clientHeight: 400,
+      scrollTop: 0, scrollLeft: 0, value: '', _listeners: listeners,
+      get className() { return this._className; }, set className(v) { this._className = String(v || ''); },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === 'class') el._className = String(v || '');
+      },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      append(...nodes) { for (const ch of nodes) if (ch && typeof ch === 'object') { ch.parentElement = this; this.children.push(ch); } },
+      replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+      closest: () => null,
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = node => {
+          for (const ch of node.children) {
+            if ((sel.startsWith('.') && ch.classList?.contains(sel.slice(1))) ||
+                (sel === '[data-jump-id]' && ch.getAttribute('data-jump-id') != null)) {
+              out.push(ch);
+            }
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      removeEventListener() {},
+      dispatchEvent(raw) {
+        let stopped = false;
+        const ev = { button: 0, ...raw, target: raw.target || this, preventDefault() {}, stopPropagation() { stopped = true; } };
+        let cur = this;
+        while (cur) {
+          for (const fn of (cur._listeners.get(ev.type) || [])) fn.call(cur, ev);
+          if (stopped) break;
+          cur = cur.parentElement;
+        }
+      }
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  const ids = ['splitter', 'context', 'relation', 'index-status', 'back', 'forward', 'pin',
+    'depth-1', 'depth-2', 'font-dec', 'font-reset', 'font-inc', 'rel-filter', 'refresh'];
+  const byId = new Map(ids.map(id => [id, makeElement(id === 'rel-filter' ? 'input' : 'div', id)]));
+  const panesEl = makeElement('main');
+  const windowListeners = new Map();
+  const posted = [];
+  let state = { depth: 2 };
+  const docMock = {
+    documentElement: { dataset: { locale: 'en' }, style: { setProperty() {} } },
+    querySelector: sel => (sel === '.panes' ? panesEl : null),
+    getElementById: id => byId.get(id) || null,
+    createElement: tag => makeElement(tag),
+    createElementNS: (_ns, tag) => makeElement(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text), parentElement: null })
+  };
+  const sandbox = {
+    document: docMock,
+    window: {
+      addEventListener: (t, fn) => { if (!windowListeners.has(t)) windowListeners.set(t, []); windowListeners.get(t).push(fn); },
+      getSelection: () => ({ removeAllRanges() {} })
+    },
+    acquireVsCodeApi: () => ({
+      getState: () => state,
+      setState: next => { state = next; },
+      postMessage: msg => posted.push(JSON.parse(JSON.stringify(msg)))
+    }),
+    requestAnimationFrame: () => 0, ResizeObserver: undefined, setTimeout, clearTimeout, console
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'media', 'panel.js'), 'utf8'), sandbox, { filename: 'media/panel.js' });
+
+  windowListeners.get('message')[0]({
+    data: {
+      type: 'snapshot', revision: 5, status: 'ready', symbol: 'root', depth: 2,
+      context: { items: [] },
+      relations: {
+        name: 'root', depth: 2,
+        groups: {
+          incoming: {
+            state: 'ok', items: [{
+              id: 'incoming:0', name: 'caller_fn', path: 'a.c', line: 10, navigable: true,
+              occurrences: [{ id: 'incoming:0:o0', line: 10 }, { id: 'incoming:0:o1', line: 15 }],
+              children: [
+                { id: 'incoming:0>c0', name: 'level2_match', path: 'b.c', line: 20, navigable: true },
+                { id: 'incoming:0>c1', name: 'level2_other', path: 'b.c', line: 30, navigable: true }
+              ]
+            }]
+          },
+          outgoing: { state: 'ok', items: [{ id: 'outgoing:0', name: 'callee_fn', path: 'a.c', line: 40, navigable: true }] },
+          references: { state: 'ok', items: [{ id: 'references:0', name: '', path: 'c.c', line: 50, snippet: 'root = 1;', navigable: true }] },
+          supertypes: { state: 'not-applicable', items: [] },
+          subtypes: { state: 'not-applicable', items: [] }
+        }
+      }
+    }
+  });
+
+  const relEl = byId.get('relation');
+  const chips = relEl.querySelectorAll('.group-chip');
+  assert.deepEqual(chips.map(c => c.textContent), ['All 3', 'Called By 1', 'Calls 1', 'References 1']);
+
+  // Click "Calls 1" chip -> only callee_fn + root remain in SVG
+  chips[2].dispatchEvent({ type: 'click', button: 0 });
+  assert.equal(relEl.querySelectorAll('.graph-card').length, 1);
+
+  // Switch back to All and filter for 2-level child "level2_match"
+  relEl.querySelectorAll('.group-chip')[0].dispatchEvent({ type: 'click', button: 0 });
+  const filterBox = byId.get('rel-filter');
+  filterBox.value = 'level2_match';
+  filterBox.dispatchEvent({ type: 'input' });
+  const titlesAfterFilter = relEl.querySelectorAll('.title').map(t => t.textContent);
+  assert(titlesAfterFilter.includes('caller_fn'));
+  assert(titlesAfterFilter.includes('level2_match'));
+  assert(!titlesAfterFilter.includes('level2_other'));
+
+  // Clear filter and double-click caller_fn header -> posts drillDown; double-clicking .card-line or references card does NOT
+  filterBox.value = '';
+  filterBox.dispatchEvent({ type: 'input' });
+  posted.length = 0;
+  const callerHdr = relEl.querySelectorAll('[data-jump-id]').find(n => n.getAttribute('data-jump-id') === 'incoming:0');
+  callerHdr.dispatchEvent({ type: 'dblclick', button: 0 });
+  assert.deepEqual(posted.at(-1), { type: 'drillDown', id: 'incoming:0', revision: 5 });
+
+  const lineRow = relEl.querySelectorAll('.card-line')[0];
+  const refCard = relEl.querySelectorAll('[data-jump-id]').find(n => n.getAttribute('data-jump-id') === 'references:0');
+  const countBefore = posted.length;
+  lineRow.dispatchEvent({ type: 'dblclick', button: 0 });
+  refCard.dispatchEvent({ type: 'dblclick', button: 0 });
+  assert.equal(posted.length, countBefore);
+});
+
+test('parseSource extracts C/C++ enum constants, namespace functions, and class/struct member methods without field false positives', () => {
+  const code = [
+    'typedef enum {',
+    '  STATE_IDLE = 0,',
+    '  STATE_RUN = calc_flag(1, 2),',
+    '  STATE_FAULT',
+    '} SystemState;',
+    'enum class BusMode : uint8_t { MODE_OFF = 0, MODE_ACTIVE = 1 };',
+    'namespace ctrl {',
+    '  struct Engine { int rpm; void stop_all(void); };',
+    '  class Driver {',
+    '  public:',
+    '    void start_loop(void) { stop_all(); }',
+    '  private:',
+    '    int field_member;',
+    '  };',
+    '  void ns_init(void) { start_loop(); }',
+    '}'
+  ].join('\n');
+  const parsed = parseSource(code, 'driver.cpp');
+  for (const sym of ['STATE_IDLE', 'STATE_RUN', 'STATE_FAULT', 'SystemState', 'BusMode', 'MODE_OFF', 'MODE_ACTIVE', 'Engine', 'Driver']) {
+    assert(parsed.defs.some(d => d.name === sym && !d.isFunction), 'Missing non-fn def: ' + sym);
+  }
+  assert(parsed.defs.some(d => d.name === 'stop_all' && d.kind === 'declaration' && d.isFunction));
+  assert(parsed.defs.some(d => d.name === 'start_loop' && d.kind === 'definition' && d.isFunction));
+  assert(parsed.defs.some(d => d.name === 'ns_init' && d.kind === 'definition' && d.isFunction));
+  assert(!parsed.defs.some(d => d.name === 'rpm'), 'Struct fields must not become global variable defs');
+  assert(!parsed.defs.some(d => d.name === 'field_member'), 'Class fields must not become global variable defs');
+  assert(parsed.calls.some(c => c.callee === 'stop_all' && parsed.scopes[c.callerIdx]?.name === 'start_loop'));
+  assert(parsed.calls.some(c => c.callee === 'start_loop' && parsed.scopes[c.callerIdx]?.name === 'ns_init'));
+});
+
+test('activate hot-toggles workspace indexer when sourceInsightPanels.preIndex configuration changes', async () => {
+  let preIndexVal = false;
+  let capturedProvider;
+  const cfgChange = emitter();
+  const inbound = emitter(), visible = emitter(), dispose = emitter(), active = emitter(),
+    selection = emitter(), change = emitter(), close = emitter();
+  const vs = host({}, []);
+  vs.Uri = { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) };
+  vs.workspace.findFiles = async () => [];
+  vs.workspace.getConfiguration = () => ({ get: (k, d) => (k === 'preIndex' ? preIndexVal : d) });
+  vs.workspace.onDidChangeConfiguration = cfgChange.on;
+  vs.workspace.onDidSaveTextDocument = () => ({ dispose() {} });
+  vs.workspace.onDidChangeTextDocument = change.on;
+  vs.workspace.onDidCloseTextDocument = close.on;
+  vs.commands.registerCommand = () => ({ dispose() {} });
+  vs.window = {
+    activeTextEditor: undefined,
+    registerWebviewViewProvider: (_id, p) => { capturedProvider = p; return { dispose() {} }; },
+    onDidChangeTextEditorSelection: selection.on,
+    onDidChangeActiveTextEditor: active.on
+  };
+
+  const subs = [];
+  activate({ extensionUri: uri('/ext'), storageUri: uri('/cache'), subscriptions: subs }, vs);
+  const posted = [];
+  const view = {
+    visible: true,
+    onDidChangeVisibility: visible.on,
+    onDidDispose: dispose.on,
+    webview: { onDidReceiveMessage: inbound.on, asWebviewUri: u => u.path, cspSource: 'csp', postMessage: async m => posted.push(m) }
+  };
+  capturedProvider.resolveWebviewView(view);
+  await inbound.fire({ type: 'ready' });
+  await until(() => posted.some(m => m.type === 'indexStatus' && m.state === 'off'), 'initially off');
+
+  // Toggle ON -> indexer starts and reports ready
+  preIndexVal = true;
+  await cfgChange.fire({ affectsConfiguration: k => k === 'sourceInsightPanels.preIndex' });
+  await until(() => posted.some(m => m.type === 'indexStatus' && m.state === 'ready'), 'hot enabled');
+
+  // Toggle OFF -> indexer disposes cleanly and emits off
+  posted.length = 0;
+  preIndexVal = false;
+  await cfgChange.fire({ affectsConfiguration: k => k === 'sourceInsightPanels.preIndex' });
+  await until(() => posted.some(m => m.type === 'indexStatus' && m.state === 'off'), 'hot disabled');
+  for (const s of subs) s.dispose();
 });

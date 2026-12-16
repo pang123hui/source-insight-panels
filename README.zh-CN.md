@@ -39,8 +39,8 @@
 - **右侧 Relation Window（关系窗口）**
   - 复刻 **Source Insight 4.0 从左到右单向正交树形图**：清晰呈现被谁调用、调用了谁、引用以及 C++ 基类/派生继承。
   - **同函数多行引用合并卡片**：同一函数内的多处调用或引用显示为 `1. line XXX`、`2. line YYY`，每行均可独立点击跳转并高亮 `»` 标记。
-  - **点查跳转不刷新面板**：在 Relation Window 点击函数或具体行跳转后，主编辑器跳到对应位置而**右侧关系图与滚动条保持稳定不变**；当你在主编辑器主动移动光标时才恢复跟随。
-  - 支持 `1级`（默认）/ `2级` 层级切换、节点与文件名实时过滤、自动合并去重重复的调用者与引用卡片。
+  - **点查不刷图与双击下钻**：在 Relation Window 单击函数或具体行跳转后，主编辑器跳到对应位置而**右侧关系图与滚动条保持稳定不变**；左键双击调用或继承卡片标题可直接以该节点为新根下钻展开（自动压入 `←` / `→` 历史）。
+  - **1 级 / 2 级与快捷过滤**：支持吸顶标题栏分类切换（全部 / 被谁调用 / 调用了谁 / 引用 / 继承）、支持命中 2 级子节点的实时文本过滤，并按文件路径隔离合并去重重复卡片。
 - **后台预索引 + LRU 内存缓存**
   - 纯 JavaScript 实现轻量级 C/C++ 工作区后台预索引（`sourceInsightPanels.preIndex`）+ 持久化磁盘缓存 + 64 条 LRU 缓存，实现 40 ms 两阶段极速刷新。
 - **高效底部交互体验**
@@ -54,10 +54,10 @@
 ## 安装方式
 
 ### 方式一：下载 VSIX 安装（推荐）
-1. 前往 [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) 下载 `source-insight-panels-1.0.1.vsix`（可选核对 `SHA256SUMS.txt`）。
+1. 前往 [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) 下载 `source-insight-panels-1.1.0.vsix`（可选核对 `SHA256SUMS.txt`）。
 2. 在 VS Code 扩展面板点击右上角 `...` → **从 VSIX 安装…**，或执行：
    ```bash
-   code --install-extension source-insight-panels-1.0.1.vsix
+   code --install-extension source-insight-panels-1.1.0.vsix
    ```
 3. 打开任意 C/C++ 工作区文件，底部将自动打开 **Source Insight** 面板并保持当前代码编辑焦点。
 
@@ -69,7 +69,7 @@ cd source-insight-panels
 npm run check
 npm test
 npm run pack
-code --install-extension dist/source-insight-panels-1.0.1.vsix --force
+code --install-extension dist/source-insight-panels-1.1.0.vsix --force
 ```
 
 ---
@@ -104,7 +104,7 @@ code --install-extension dist/source-insight-panels-1.0.1.vsix --force
 ## 验证
 
 - `npm run check`：源码、前端脚本与打包工具语法检查
-- `npm test`：运行 28 项单元测试与集成测试（`node --test test/*.test.js`）
+- `npm test`：运行 34 项单元测试与集成测试（`node --test test/*.test.js`）
 - `test/run-vscode-smoke.ps1`：在隔离配置中启动实际 VS Code 扩展宿主进行冒烟验收
 - `test/acceptance/run.ps1`：使用真实 `clangd` 验证端到端语言服务与 UI 行为
 

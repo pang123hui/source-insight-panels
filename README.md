@@ -39,8 +39,8 @@ Cursor-following **Context Window** (left) and **Relation Window** (right) insid
 - **Relation Window (Right Pane)**
   - Faithful **Source Insight 4.0 left-to-right orthogonal tree graph** showing callers (`incoming`), callees (`outgoing`), references, and C++ inheritance (`supertypes` / `subtypes`).
   - **Multi-line occurrence cards**: multiple call or reference sites inside the same function stack as `1. line XXX`, `2. line YYY`, each independently clickable with an active `»` marker.
-  - **Stable navigation on click**: clicking any card header or line jumps the main editor straight to that source location **without wiping or resetting the Relation Window**; tracking resumes once you move the cursor in the editor.
-  - **1-Lvl / 2-Lvl depth toggle**, live node/file filtering, and automatic deduplication of caller functions vs. raw references.
+  - **Stable navigation & double-click drill-down**: clicking any card header or line jumps the main editor straight to that source location **without wiping or resetting the Relation Window**; double-clicking a call or type card header drills down into that node as the new root (pushed onto `←` / `→` history).
+  - **1-Lvl / 2-Lvl depth toggle**, sticky graph header with category filter pills (`All`, `Called By`, `Calls`, `References`, `Types`), live 2-level node/file filtering, and path-safe deduplication of callers vs. references.
 - **Instant Hybrid Pre-Indexer + LRU Cache**
   - Pure JavaScript background workspace scanner (`sourceInsightPanels.preIndex`) with persisted cache + 64-entry memory LRU + 40 ms two-phase refresh—delivers instant responses even on large C/C++ codebases while `clangd` or Microsoft C/C++ refines results asynchronously.
 - **Ergonomic Bottom Panel Controls**
@@ -53,10 +53,10 @@ Cursor-following **Context Window** (left) and **Relation Window** (right) insid
 ## Installation
 
 ### Option 1: Install Pre-Built VSIX (Recommended)
-1. Download `source-insight-panels-1.0.1.vsix` (and optionally verify `SHA256SUMS.txt`) from the [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) page.
+1. Download `source-insight-panels-1.1.0.vsix` (and optionally verify `SHA256SUMS.txt`) from the [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) page.
 2. In VS Code, open the Extensions view → `...` menu → **Install from VSIX...** (or run in terminal):
    ```bash
-   code --install-extension source-insight-panels-1.0.1.vsix
+   code --install-extension source-insight-panels-1.1.0.vsix
    ```
 3. Open any C/C++ workspace. The **Source Insight** panel opens automatically at the bottom once per window while preserving editor focus.
 
@@ -68,7 +68,7 @@ cd source-insight-panels
 npm run check
 npm test
 npm run pack
-code --install-extension dist/source-insight-panels-1.0.1.vsix --force
+code --install-extension dist/source-insight-panels-1.1.0.vsix --force
 ```
 
 ---
@@ -103,7 +103,7 @@ code --install-extension dist/source-insight-panels-1.0.1.vsix --force
 ## Verification
 
 - `npm run check` — Syntax verification across all source, media, and packaging scripts
-- `npm test` — 28 unit & integration tests using mocked VS Code hosts (`node --test test/*.test.js`)
+- `npm test` — 34 unit & integration tests using mocked VS Code hosts (`node --test test/*.test.js`)
 - `test/run-vscode-smoke.ps1` — Launches an isolated VS Code Extension Development Host with synthetic fixtures
 - `test/acceptance/run.ps1` — Runs end-to-end verification against `clangd` in an isolated VS Code profile
 

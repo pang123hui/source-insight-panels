@@ -199,6 +199,13 @@ function toVsCodeRange(vscode, range) {
   return { start: { line: sLine, character: sChar }, end: { line: eLine, character: eChar } };
 }
 
+function reviveTargetUri(vscode, rawUri) {
+  return (typeof vscode?.Uri?.revive === 'function' && rawUri &&
+    !(vscode.Uri && rawUri instanceof vscode.Uri))
+    ? vscode.Uri.revive(rawUri)
+    : rawUri;
+}
+
 function sameSymbolPosition(a, b) {
   return a && b && a.symbol === b.symbol && a.uri.toString() === b.uri.toString() &&
     a.position.line === b.position.line && a.position.character === b.position.character;
@@ -225,9 +232,8 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
       webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'media')] };
 
       let refresh;
-      const indexer = indexerController?.indexer;
       const model = suppliedModel || createModel(vscode, {
-        indexer,
+        getIndexer: () => indexerController?.indexer,
         onSlotReleased: () => { if (view.visible && ready) refresh.retryIfBusy(); }
       });
 
@@ -246,9 +252,10 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
 
       function sendIndexStatus(statusValue) {
         if (!ready || !view.visible) return;
+        const liveIndexer = indexerController?.indexer;
         void Promise.resolve(webview.postMessage({
           type: 'indexStatus',
-          ...(statusValue || indexer?.getStatus?.() || { state: 'off', indexed: 0, total: 0 })
+          ...(statusValue || liveIndexer?.getStatus?.() || { state: 'off', indexed: 0, total: 0 })
         })).catch(() => {});
       }
 
@@ -398,11 +405,7 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
           targetRange = { start: { line: zeroLine, character: 0 }, end: { line: zeroLine, character: 0 } };
         }
         try {
-          const targetUri = (typeof vscode?.Uri?.revive === 'function' && target.uri &&
-            !(vscode.Uri && target.uri instanceof vscode.Uri))
-            ? vscode.Uri.revive(target.uri)
-            : target.uri;
-          const document = await vscode.workspace.openTextDocument(targetUri);
+          const document = await vscode.workspace.openTextDocument(reviveTargetUri(vscode, target.uri));
           if (!view.visible || snapshot.revision !== revision || targets.get(id) !== target) return;
           if (targetRange.start.line >= document.lineCount) return;
           const column = vscode.window.activeTextEditor?.viewColumn || lastEditor?.viewColumn || vscode.ViewColumn.Active;
@@ -414,6 +417,53 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
           if (!id.startsWith('context:')) {
             relationJumpGuard = { uriStr: document.uri.toString(), line: selection.start.line, until: Date.now() + 1500 };
           }
+        } catch {
+          const L = EXT_I18N[detectLocale(vscode)] || EXT_I18N.en;
+          void vscode.window.showWarningMessage(L.openError);
+        }
+      }
+
+      async function drillDownTarget(id, revision) {
+        if (revision !== snapshot.revision || typeof id !== 'string') return;
+        const target = targets.get(id);
+        if (!target || !safeUri(target.uri)) return;
+        relationJumpGuard = null;
+        try {
+          const document = await vscode.workspace.openTextDocument(reviveTargetUri(vscode, target.uri));
+          if (!view.visible || snapshot.revision !== revision || targets.get(id) !== target) return;
+          if (!LANGUAGES.has(document.languageId)) return;
+          const line = Math.max(0, Number.isInteger(target.range?.start?.line) ? target.range.start.line : 0);
+          const ch = Math.max(0, Number.isInteger(target.range?.start?.character) ? target.range.start.character : 0);
+          if (line >= document.lineCount) return;
+          const probePos = { line, character: ch };
+          const wordRange = typeof document.getWordRangeAtPosition === 'function'
+            ? document.getWordRangeAtPosition(probePos, /[A-Za-z_][A-Za-z_0-9]*/)
+            : undefined;
+          const lineText = document.lineAt(line).text;
+          let symPos = wordRange?.start;
+          let symbol = wordRange ? document.getText(wordRange) : '';
+          if (!symbol) {
+            const tail = lineText.slice(ch);
+            const m = /[A-Za-z_][A-Za-z_0-9]*/.exec(tail) || /[A-Za-z_][A-Za-z_0-9]*/.exec(lineText);
+            if (!m) return;
+            const startChar = lineText.indexOf(m[0], tail.includes(m[0]) ? ch : 0);
+            symPos = { line, character: startChar };
+            symbol = m[0];
+          }
+          if (!symbol || symbol.length > 200 || KEYWORDS.has(symbol)) return;
+          const column = vscode.window.activeTextEditor?.viewColumn || lastEditor?.viewColumn || vscode.ViewColumn.Active;
+          const selection = document.validateRange(toVsCodeRange(vscode, wordRange || { start: symPos, end: symPos }));
+          await vscode.window.showTextDocument(document, { viewColumn: column, selection, preview: true });
+          relationJumpGuard = null;
+          if (!view.visible || snapshot.revision !== revision) return;
+          const drillReq = {
+            key: JSON.stringify([document.uri.toString(), document.version ?? 0, symPos.line, symPos.character]),
+            uri: document.uri,
+            position: symPos,
+            symbol,
+            languageId: document.languageId
+          };
+          runRequest(drillReq, true, true);
         } catch {
           const L = EXT_I18N[detectLocale(vscode)] || EXT_I18N.en;
           void vscode.window.showWarningMessage(L.openError);
@@ -474,7 +524,8 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
           return;
         }
         if (message.type === 'rebuildIndex') {
-          if (indexer?.rebuild) void indexer.rebuild();
+          const liveIndexer = indexerController?.indexer;
+          if (liveIndexer?.rebuild) void liveIndexer.rebuild();
           return;
         }
         if (message.type === 'refresh') { model.invalidateCache?.(); update(true); return; }
@@ -500,6 +551,10 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
           await jumpToTarget(message.id, message.revision, message.line);
           return;
         }
+        if (message.type === 'drillDown') {
+          await drillDownTarget(message.id, message.revision);
+          return;
+        }
         if (message.type === 'open') {
           await jumpToTarget(message.id, message.revision);
         }
@@ -516,10 +571,9 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
         update();
       }));
       disposables.push(vscode.workspace.onDidChangeTextDocument(event => {
-        if (event.contentChanges.length) {
-          model.invalidateCache?.();
-          if (event.document === lastEditor?.document) update();
-        }
+        if (!event.contentChanges.length || !LANGUAGES.has(event.document.languageId)) return;
+        model.invalidateCache?.();
+        if (event.document === lastEditor?.document) update();
       }));
       disposables.push(vscode.workspace.onDidCloseTextDocument(document => {
         if (document === lastEditor?.document) { lastEditor = undefined; update(); }
@@ -573,29 +627,44 @@ function createAutoOpener(vscode) {
   };
 }
 
-function activate(context) {
-  const vscode = require('vscode');
+function activate(context, testVscode) {
+  const vscode = testVscode || require('vscode');
   const autoOpener = createAutoOpener(vscode);
-  const preIndexEnabled = vscode.workspace?.getConfiguration?.('sourceInsightPanels')?.get('preIndex', true) !== false;
   const statusListeners = new Set();
   const updateListeners = new Set();
   let indexer;
-  if (preIndexEnabled) {
+  const indexerController = {
+    indexer: undefined,
+    onStatus(fn) { statusListeners.add(fn); return { dispose: () => statusListeners.delete(fn) }; },
+    onDidUpdate(fn) { updateListeners.add(fn); return { dispose: () => updateListeners.delete(fn) }; }
+  };
+
+  function startIndexer() {
+    if (indexer) return;
     indexer = createWorkspaceIndexer(vscode, {
       storageUri: context.storageUri,
       onStatus: st => { for (const fn of statusListeners) fn(st); },
       onDidUpdate: () => { for (const fn of updateListeners) fn(); }
     });
+    indexerController.indexer = indexer;
     indexer.start();
   }
-  const indexerController = {
-    indexer,
-    onStatus(fn) { statusListeners.add(fn); return { dispose: () => statusListeners.delete(fn) }; },
-    onDidUpdate(fn) { updateListeners.add(fn); return { dispose: () => updateListeners.delete(fn) }; }
-  };
+
+  function stopIndexer() {
+    if (!indexer) return;
+    indexer.dispose();
+    indexer = undefined;
+    indexerController.indexer = undefined;
+    for (const fn of statusListeners) fn({ state: 'off', indexed: 0, total: 0 });
+    for (const fn of updateListeners) fn();
+  }
+
+  if (vscode.workspace?.getConfiguration?.('sourceInsightPanels')?.get('preIndex', true) !== false) {
+    startIndexer();
+  }
 
   context.subscriptions.push(
-    { dispose: () => indexer?.dispose() },
+    { dispose: () => stopIndexer() },
     vscode.window.registerWebviewViewProvider(VIEW,
       createProvider(vscode, context.extensionUri, undefined, () => autoOpener.markOpened(), indexerController)),
     vscode.commands.registerCommand('sourceInsightPanels.open',
@@ -621,6 +690,15 @@ function activate(context) {
       void autoOpener.maybeOpen(editor);
     })
   );
+  if (typeof vscode.workspace.onDidChangeConfiguration === 'function') {
+    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration?.('sourceInsightPanels.preIndex')) {
+        const nextEnabled = vscode.workspace?.getConfiguration?.('sourceInsightPanels')?.get('preIndex', true) !== false;
+        if (nextEnabled) startIndexer();
+        else stopIndexer();
+      }
+    }));
+  }
   if (typeof vscode.workspace.onDidCreateFiles === 'function') {
     context.subscriptions.push(vscode.workspace.onDidCreateFiles(e => {
       if (!indexer) return;

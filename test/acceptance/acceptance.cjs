@@ -16,7 +16,7 @@ async function run() {
     const clangd = vscode.extensions.getExtension('llvm-vs-code-extensions.vscode-clangd');
     assert(product && clangd, 'Both verified VSIX packages must be present in the isolated host');
     assert(product.extensionPath.toLowerCase().startsWith(path.join(location, 'extensions').toLowerCase()));
-    assert.equal(product.packageJSON.version, '1.0.0');
+    assert.equal(product.packageJSON.version, require('../../package.json').version);
     assert.equal(clangd.packageJSON.version, '0.6.0');
     const { createModel, locationOf } = require(path.join(product.extensionPath, 'src', 'model.js'));
     const { caretRequest } = require(path.join(product.extensionPath, 'src', 'extension.js'));

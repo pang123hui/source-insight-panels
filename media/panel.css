@@ -45,7 +45,7 @@ body { margin: 0; padding: 0; color: var(--vscode-foreground); background: var(-
 button, input { color: inherit; font: inherit; }
 button { cursor: pointer; }
 button:disabled { opacity: .45; cursor: default; }
-button:focus-visible, input:focus-visible, summary:focus-visible, .graph-node:focus-visible, .splitter:focus-visible {
+button:focus-visible, input:focus-visible, summary:focus-visible, .card-header:focus-visible, .card-line:focus-visible, .splitter:focus-visible {
   outline: 1px solid var(--accent); outline-offset: -1px;
 }
 .panes { height: 100%; display: grid; grid-template-columns: minmax(140px, 54fr) 4px minmax(140px, 46fr); }
@@ -61,17 +61,26 @@ h2 span { font-weight: normal; white-space: nowrap; }
 .scroll { min-height: 0; overflow: auto; flex: 1; }
 .tools { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .toggle { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
-.tools button, .jump, .expand-btn, .graph-more {
+.tools button, .jump, .expand-btn {
   background: none; border: 1px solid var(--border); padding: 1px 6px; border-radius: 3px; font-size: .92em;
 }
-.tools button:hover:not(:disabled), .jump:hover:not(:disabled), .expand-btn:hover:not(:disabled),
-.graph-more:hover:not(:disabled), summary:hover { background: var(--hover); }
+.tools button:hover:not(:disabled), .jump:hover:not(:disabled), .expand-btn:hover:not(:disabled), summary:hover {
+  background: var(--hover);
+}
 .tools button[aria-pressed="true"] { color: var(--vscode-button-secondaryForeground, inherit);
   background: var(--vscode-button-secondaryBackground, var(--hover)); border-color: var(--accent); }
 .index-badge { color: var(--muted); font-size: .86em; }
 .index-badge.indexing { color: var(--accent); border-color: var(--accent); }
 .status { margin: 6px 9px; line-height: 1.4; }
-.graph-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin: 5px 9px 2px; }
+.graph-head { position: sticky; top: 0; z-index: 2; background: var(--vscode-panel-background);
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;
+  margin: 0; padding: 5px 9px 4px; border-bottom: 1px solid var(--border); }
+.group-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.group-chip { background: none; border: 1px solid var(--border); border-radius: 3px; padding: 1px 6px;
+  font-size: .84em; color: var(--muted); }
+.group-chip:hover { background: var(--hover); color: var(--vscode-foreground); }
+.group-chip[aria-pressed="true"] { color: var(--vscode-button-secondaryForeground, inherit);
+  background: var(--vscode-button-secondaryBackground, var(--hover)); border-color: var(--accent); }
 .symbol { margin: 0; overflow-wrap: anywhere; font-weight: 650; }
 .symbol-source { font-weight: normal; font-size: .86em; color: var(--muted); margin-left: 6px; }
 .filter-box { background: var(--vscode-input-background, transparent); color: var(--vscode-input-foreground, inherit);
@@ -115,6 +124,7 @@ summary { padding: 4px 8px; cursor: pointer; }
 .graph-card.active rect.card-bg { stroke: var(--accent); stroke-width: 1.5; }
 .card-header { cursor: pointer; }
 .card-header:hover .card-header-bg, .card-header:focus .card-header-bg { fill: var(--hover); }
+.card-header:focus-visible .card-header-bg, .card-line:focus-visible .card-line-bg { stroke: var(--accent); stroke-width: 1; }
 .card-header-bg { fill: transparent; }
 .card-divider { stroke: var(--divider-color); stroke-width: 1.8; }
 .card-line { cursor: pointer; }
@@ -122,13 +132,9 @@ summary { padding: 4px 8px; cursor: pointer; }
 .card-line:hover .card-line-bg, .card-line:focus .card-line-bg { fill: var(--hover); }
 .card-line.active .card-line-bg { fill: var(--vscode-list-activeSelectionBackground, #094771); }
 .card-line.active text { fill: var(--vscode-list-activeSelectionForeground, #ffffff); font-weight: 600; }
-.card-more { cursor: pointer; }
-.card-more:hover .card-line-bg { fill: var(--hover); }
-.card-more text { fill: var(--accent); font-size: var(--si-graph-line); }
 .graph text { fill: var(--vscode-foreground, currentColor); font-family: var(--vscode-font-family, system-ui); }
 .graph .title { font-size: var(--si-graph-title); font-weight: 600; }
 .graph .line-label { font-size: var(--si-graph-line); font-family: var(--vscode-editor-font-family, Consolas, monospace); }
-.graph .sub { font-size: var(--si-graph-sub); fill: var(--muted); }
 .icon-call { fill: var(--call-accent); }
 .icon-type { fill: var(--type-accent); }
 .icon-ref { fill: var(--ref-accent); }
