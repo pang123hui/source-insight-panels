@@ -54,10 +54,10 @@
 ## 安装方式
 
 ### 方式一：下载 VSIX 安装（推荐）
-1. 前往 [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) 下载 `source-insight-panels-1.1.0.vsix`（可选核对 `SHA256SUMS.txt`）。
+1. 前往 [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) 下载 `source-insight-panels-1.1.1.vsix`（可选核对 `SHA256SUMS.txt`）。
 2. 在 VS Code 扩展面板点击右上角 `...` → **从 VSIX 安装…**，或执行：
    ```bash
-   code --install-extension source-insight-panels-1.1.0.vsix
+   code --install-extension source-insight-panels-1.1.1.vsix
    ```
 3. 打开任意 C/C++ 工作区文件，底部将自动打开 **Source Insight** 面板并保持当前代码编辑焦点。
 
@@ -69,7 +69,7 @@ cd source-insight-panels
 npm run check
 npm test
 npm run pack
-code --install-extension dist/source-insight-panels-1.1.0.vsix --force
+code --install-extension dist/source-insight-panels-1.1.1.vsix --force
 ```
 
 ---
@@ -104,7 +104,7 @@ code --install-extension dist/source-insight-panels-1.1.0.vsix --force
 ## 验证
 
 - `npm run check`：源码、前端脚本与打包工具语法检查
-- `npm test`：运行 34 项单元测试与集成测试（`node --test test/*.test.js`）
+- `npm test`：运行 38 项单元测试与集成测试（`node --test test/*.test.js`）
 - `test/run-vscode-smoke.ps1`：在隔离配置中启动实际 VS Code 扩展宿主进行冒烟验收
 - `test/acceptance/run.ps1`：使用真实 `clangd` 验证端到端语言服务与 UI 行为
 

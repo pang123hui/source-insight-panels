@@ -1,6 +1,6 @@
 # 更新日志
 
-## 未发布 · 2026-12-19
+## 1.1.1 · 2026-12-19
 
 - 修复：预索引解析器支持 `extern "C" { ... }`（含注释间隔）、C++ 尾修饰符（`const`、`volatile`、`override`、`final`、`noexcept(...)`、`&`/`&&`、尾置返回类型 `->` 及 `__attribute__`）、纯虚/`= default`/`= delete` 声明、构造函数成员初始化列表（圆括号与大括号）；排除类内非构造函数宏调用（如 `DISALLOW_COPY_AND_ASSIGN`）与成员结构体字段误报为全局符号。
 - 修复：`sanitizeSource` 正确处理 CRLF 字符串续行（`\\\r\n`）及 C++ 原始字符串（`R"` / `LR"` / `uR"` / `UR"` / `u8R"`）；完善多变量/大括号初始化器解析，保留 `static`/`extern` 属性并避免 `extern struct ...` 重复生成定义/声明及数组长度同名变量列号偏移。

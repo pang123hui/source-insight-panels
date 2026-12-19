@@ -53,10 +53,10 @@ Cursor-following **Context Window** (left) and **Relation Window** (right) insid
 ## Installation
 
 ### Option 1: Install Pre-Built VSIX (Recommended)
-1. Download `source-insight-panels-1.1.0.vsix` (and optionally verify `SHA256SUMS.txt`) from the [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) page.
+1. Download `source-insight-panels-1.1.1.vsix` (and optionally verify `SHA256SUMS.txt`) from the [GitHub Releases](https://github.com/pang123hui/source-insight-panels/releases) page.
 2. In VS Code, open the Extensions view → `...` menu → **Install from VSIX...** (or run in terminal):
    ```bash
-   code --install-extension source-insight-panels-1.1.0.vsix
+   code --install-extension source-insight-panels-1.1.1.vsix
    ```
 3. Open any C/C++ workspace. The **Source Insight** panel opens automatically at the bottom once per window while preserving editor focus.
 
@@ -68,7 +68,7 @@ cd source-insight-panels
 npm run check
 npm test
 npm run pack
-code --install-extension dist/source-insight-panels-1.1.0.vsix --force
+code --install-extension dist/source-insight-panels-1.1.1.vsix --force
 ```
 
 ---
@@ -103,7 +103,7 @@ code --install-extension dist/source-insight-panels-1.1.0.vsix --force
 ## Verification
 
 - `npm run check` — Syntax verification across all source, media, and packaging scripts
-- `npm test` — 34 unit & integration tests using mocked VS Code hosts (`node --test test/*.test.js`)
+- `npm test` — 38 unit & integration tests using mocked VS Code hosts (`node --test test/*.test.js`)
 - `test/run-vscode-smoke.ps1` — Launches an isolated VS Code Extension Development Host with synthetic fixtures
 - `test/acceptance/run.ps1` — Runs end-to-end verification against `clangd` in an isolated VS Code profile
 
