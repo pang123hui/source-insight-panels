@@ -54,12 +54,12 @@ function createRefresh({ queryContext, queryRelations, queryFastContext, queryFa
     key = request?.key;
     const token = revision;
     if (!request) {
-      publish({ revision: token, status: 'idle', symbol: '' });
+      publish({ revision: token, status: 'idle', symbol: '', symbolId: '' });
       return;
     }
     lastRequest = request;
     const valid = () => !disposed && revision === token;
-    const snapshot = { revision: token, status: 'loading', symbol: request.symbol };
+    const snapshot = { revision: token, status: 'loading', symbol: request.symbol, symbolId: request.symbolId || '' };
     lastSnapshot = snapshot;
 
     let ctxCached = false;

@@ -1,5 +1,7 @@
 'use strict';
 
+const { readableFrom } = require('./model');
+
 const MAX_INDEX_FILES = 6000;
 const MAX_INDEX_FILE_BYTES = 1024 * 1024;
 const MAX_CACHE_BYTES = 15 * 1024 * 1024;
@@ -9,7 +11,7 @@ const MAX_GROUP = 60;
 const MAX_OCCURRENCES = 30;
 const MAX_DEPTH2_PARENTS = 8;
 const MAX_DEPTH2_CHILDREN = 4;
-const INCLUDE_GLOB = '**/*.{c,h,cpp,hpp,cc,hh,cxx,hxx,inc}';
+const INCLUDE_GLOB = '**/*.{c,h,cpp,hpp,cc,hh,cxx,hxx,inc,cu,cuh}';
 const EXCLUDE_GLOB = '**/{.git,.svn,.hg,node_modules,dist,out,build,obj,hex,lst,err,Debug,Release}/**';
 const CACHE_FILE = 'symbol-index-v2.json';
 const CACHE_SCHEMA_VERSION = 2;
@@ -64,15 +66,36 @@ function sanitizeSource(text) {
       }
       continue;
     }
+    if (ch === 'R' && next === '"') {
+      const beforeR = text.slice(Math.max(0, i - 2), i);
+      const prefixMatch = /(?:^|[^A-Za-z_0-9])(?:u8|[LuU])?$/.exec(beforeR);
+      const openParen = prefixMatch ? text.indexOf('(', i + 2) : -1;
+      const delim = openParen >= 0 && openParen - (i + 2) <= 16 ? text.slice(i + 2, openParen) : null;
+      if (delim !== null && !/[\s\\()"]/.test(delim)) {
+        const endMarker = ')' + delim + '"';
+        const closeIdx = text.indexOf(endMarker, openParen + 1);
+        const stop = closeIdx >= 0 ? closeIdx + endMarker.length : len;
+        while (i < stop) {
+          out[i] = (text[i] === '\n' || text[i] === '\r') ? text[i] : ' ';
+          i += 1;
+        }
+        continue;
+      }
+    }
     if (ch === '"' || ch === '\'') {
       const quote = ch;
       out[i++] = ' ';
       while (i < len) {
         const c = text[i];
         if (c === '\\' && i + 1 < len) {
-          out[i] = (c === '\n' || c === '\r') ? c : ' ';
-          out[i + 1] = (text[i + 1] === '\n' || text[i + 1] === '\r') ? text[i + 1] : ' ';
-          i += 2;
+          out[i++] = ' ';
+          if (text[i] === '\r' && text[i + 1] === '\n') {
+            out[i++] = '\r';
+            out[i++] = '\n';
+          } else {
+            out[i] = (text[i] === '\n' || text[i] === '\r') ? text[i] : ' ';
+            i += 1;
+          }
           continue;
         }
         if (c === quote) { out[i++] = ' '; break; }
@@ -151,6 +174,8 @@ function parseSource(text, filePath = '') {
   // 2. Track braces to find functions, enums/enumerators, structs/classes, namespaces, typedefs, and globals.
   const len = clean.length;
   const braceStack = []; // { kind: 'namespace'|'type'|'enum'|'fn'|'other', activeFn?, pendingRecord?, bodyStart? }
+  const handledVarSemis = new Set();
+  let initFlags = null;
   let stmtStart = 0;
   let pendingFn = null;
 
@@ -184,6 +209,147 @@ function parseSource(text, filePath = '') {
       }
     }
     flushChunk(bodyEnd);
+  }
+
+  function scanTopLevelVarDefs(lhs, baseOffset, inheritedFlags = {}) {
+    let paren = 0;
+    let bracket = 0;
+    let brace = 0;
+    let angle = 0;
+    let inInit = false;
+    let chunkStart = 0;
+    const isExtern = Boolean(inheritedFlags.isExtern || /\bextern\b/.test(lhs));
+    const isStatic = Boolean(inheritedFlags.isStatic || /\bstatic\b/.test(lhs));
+    const flush = chunkEnd => {
+      const seg = lhs.slice(chunkStart, chunkEnd);
+      const eqIdx = seg.indexOf('=');
+      const namePart = (eqIdx >= 0 ? seg.slice(0, eqIdx) : seg).trim();
+      if (/[()]/.test(namePart)) return;
+      const vm = /([A-Za-z_][A-Za-z_0-9]*)\s*(?:\[[^\]]*\])*\s*$/.exec(namePart);
+      if (vm && !SKIP_WORDS.has(vm[1])) {
+        const idx = baseOffset + chunkStart + seg.indexOf(namePart) + vm.index;
+        const pos = lineColAt(lineStarts, idx);
+        addDef({
+          name: vm[1],
+          kind: isExtern ? 'declaration' : 'definition',
+          line: pos.line,
+          col: pos.col,
+          endLine: pos.line,
+          isFunction: false,
+          isStatic
+        });
+      }
+    };
+    for (let k = 0; k < lhs.length; k += 1) {
+      const c = lhs[k];
+      if (c === '(') paren += 1;
+      else if (c === ')' && paren > 0) paren -= 1;
+      else if (c === '[') bracket += 1;
+      else if (c === ']' && bracket > 0) bracket -= 1;
+      else if (c === '{') brace += 1;
+      else if (c === '}' && brace > 0) brace -= 1;
+      else if (!inInit && c === '<') angle += 1;
+      else if (!inInit && c === '>' && angle > 0) angle -= 1;
+      else if (c === '=' && paren === 0 && bracket === 0 && brace === 0 && angle === 0) {
+        inInit = true;
+      } else if (c === ',' && paren === 0 && bracket === 0 && brace === 0 && angle === 0) {
+        flush(k);
+        chunkStart = k + 1;
+        inInit = false;
+      }
+    }
+    flush(lhs.length);
+  }
+
+  function advanceFnSuffix(startIdx) {
+    let k = startIdx;
+    const skipWs = () => { while (k < len && /\s/.test(clean[k])) k += 1; };
+    const skipBalanced = (openCh, closeCh) => {
+      if (clean[k] !== openCh) return false;
+      let depth = 0;
+      while (k < len) {
+        if (clean[k] === openCh) depth += 1;
+        else if (clean[k] === closeCh) {
+          depth -= 1;
+          if (depth === 0) { k += 1; return true; }
+        }
+        k += 1;
+      }
+      return false;
+    };
+    while (k < len) {
+      skipWs();
+      const c = clean[k];
+      if (c === '{' || c === ';') return k;
+      if (c === '=') {
+        const spec = /^=\s*(?:0|default|delete)\s*;/.exec(clean.slice(k, k + 32));
+        if (spec) return k + spec[0].length - 1;
+        return -1;
+      }
+      if (c === '&') {
+        k += clean[k + 1] === '&' ? 2 : 1;
+        continue;
+      }
+      if (c === '-' && clean[k + 1] === '>') {
+        k += 2;
+        let paren = 0;
+        let bracket = 0;
+        let angle = 0;
+        while (k < len) {
+          const ch2 = clean[k];
+          if (ch2 === '-' && clean[k + 1] === '>') { k += 2; continue; }
+          if (ch2 === '(') paren += 1;
+          else if (ch2 === ')' && paren > 0) paren -= 1;
+          else if (ch2 === '[') bracket += 1;
+          else if (ch2 === ']' && bracket > 0) bracket -= 1;
+          else if (ch2 === '<') angle += 1;
+          else if (ch2 === '>' && angle > 0) angle -= 1;
+          else if (paren === 0 && bracket === 0 && angle === 0 && (ch2 === '{' || ch2 === ';')) return k;
+          k += 1;
+        }
+        return -1;
+      }
+      if (c === ':' && clean[k + 1] !== ':') {
+        // C++ constructor member initializer list: : m1(v), m2{0} { ... }
+        k += 1;
+        let depth = 0;
+        while (k < len) {
+          const ch2 = clean[k];
+          if (ch2 === '(') { if (!skipBalanced('(', ')')) return -1; continue; }
+          if (ch2 === '{') {
+            if (depth === 0) {
+              // If followed by ',' or another '{', it's a brace-init member; otherwise it's the function body.
+              const save = k;
+              if (!skipBalanced('{', '}')) return -1;
+              skipWs();
+              if (clean[k] === ',') { k += 1; continue; }
+              if (clean[k] === '{') return k;
+              return save;
+            }
+            return k;
+          }
+          if (ch2 === ';') return -1;
+          if (ch2 === '<') depth += 1;
+          else if (ch2 === '>' && depth > 0) depth -= 1;
+          k += 1;
+        }
+        return -1;
+      }
+      const kwMatch = /^(const|volatile|override|final|noexcept|__attribute__|__declspec)\b/.exec(clean.slice(k, k + 24));
+      if (kwMatch) {
+        k += kwMatch[1].length;
+        skipWs();
+        if ((kwMatch[1] === 'noexcept' || kwMatch[1] === '__attribute__' || kwMatch[1] === '__declspec') && clean[k] === '(') {
+          if (!skipBalanced('(', ')')) return -1;
+        }
+        continue;
+      }
+      if (c === '[') {
+        if (clean[k + 1] === '[' && skipBalanced('[', ']')) continue;
+      }
+      return -1;
+    }
+    return -1;
   }
 
   let i = 0;
@@ -227,10 +393,18 @@ function parseSource(text, filePath = '') {
           if (pendingFn.line !== bracePos.line) headerLines.add(pendingFn.line);
           pendingFn = null;
           braceStack.push({ kind: 'fn', activeFn: scope });
-        } else if (/\bnamespace(?:\s+[A-Za-z_][A-Za-z_0-9]*(?:::[A-Za-z_][A-Za-z_0-9]*)*)?\s*$/.test(trimmedHeader)) {
+        } else if (/\bnamespace(?:\s+[A-Za-z_][A-Za-z_0-9]*(?:::[A-Za-z_][A-Za-z_0-9]*)*)?\s*$/.test(trimmedHeader) ||
+            (trimmedHeader === 'extern' && /\bextern\s*"C(?:\+\+)?"(?:\s|\/\*[\s\S]*?\*\/)*$/.test(text.slice(stmtStart, i)))) {
+          pendingFn = null;
           braceStack.push({ kind: 'namespace' });
           stmtStart = i + 1;
         } else {
+          pendingFn = null;
+          const recordFlags = {
+            isTypedef: /\btypedef\b/.test(header),
+            isStatic: /\bstatic\b/.test(header),
+            isExtern: /\bextern\b/.test(header)
+          };
           const enumRec = /\benum(?:\s+(?:class|struct))?(?:\s+([A-Za-z_][A-Za-z_0-9]*))?(?:\s*:[^{]*)?$/.exec(trimmedHeader);
           if (enumRec && !/=/.test(trimmedHeader)) {
             if (enumRec[1] && !SKIP_WORDS.has(enumRec[1])) {
@@ -241,7 +415,7 @@ function parseSource(text, filePath = '') {
             braceStack.push({
               kind: 'enum',
               bodyStart: i + 1,
-              pendingRecord: { isTypedef: /\btypedef\b/.test(header) }
+              pendingRecord: recordFlags
             });
           } else {
             const rec = /\b(struct|union|class)\s+([A-Za-z_][A-Za-z_0-9]*)\s*(?::[^{]*)?$/.exec(trimmedHeader);
@@ -249,12 +423,19 @@ function parseSource(text, filePath = '') {
               const idx = stmtStart + header.lastIndexOf(rec[2]);
               const pos = lineColAt(lineStarts, idx);
               addDef({ name: rec[2], kind: 'definition', line: pos.line, col: pos.col, endLine: pos.line, isFunction: false, isStatic: false });
-              braceStack.push({ kind: 'type', pendingRecord: { isTypedef: /\btypedef\b/.test(header) } });
+              braceStack.push({ kind: 'type', name: rec[2], pendingRecord: recordFlags });
               stmtStart = i + 1;
-            } else if (/^(?:typedef\s+)?(?:struct|union|class)\b/.test(trimmedHeader)) {
-              braceStack.push({ kind: 'type', pendingRecord: { isTypedef: /\btypedef\b/.test(header) } });
+            } else if (/^(?:typedef\s+)?(?:struct|union|class)\b/.test(trimmedHeader) && !/=/.test(trimmedHeader)) {
+              braceStack.push({ kind: 'type', pendingRecord: recordFlags });
               stmtStart = i + 1;
             } else {
+              if (inGlobalScope() && /=/.test(trimmedHeader) && !/\btypedef\b/.test(trimmedHeader)) {
+                const trimStart = header.indexOf(trimmedHeader);
+                scanTopLevelVarDefs(trimmedHeader, stmtStart + (trimStart >= 0 ? trimStart : 0));
+                if (!initFlags) {
+                  initFlags = { isStatic: /\bstatic\b/.test(trimmedHeader), isExtern: /\bextern\b/.test(trimmedHeader) };
+                }
+              }
               braceStack.push({ kind: 'other' });
             }
           }
@@ -278,14 +459,24 @@ function parseSource(text, filePath = '') {
           extractEnumConstants(frame.bodyStart, i);
         }
         if (frame.pendingRecord) {
-          // Allow trailing typedef name before ';'
+          // Allow trailing typedef name or variable list before ';'
           const semiIdx = clean.indexOf(';', i + 1);
           const after = clean.slice(i + 1, semiIdx === -1 ? i + 1 : semiIdx);
-          const m = /([A-Za-z_][A-Za-z_0-9]*)\s*$/.exec(after.trim());
-          if (m && !SKIP_WORDS.has(m[1])) {
-            const nameIdx = i + 1 + after.lastIndexOf(m[1]);
-            const pos = lineColAt(lineStarts, nameIdx);
-            addDef({ name: m[1], kind: 'definition', line: pos.line, col: pos.col, endLine: pos.line, isFunction: false, isStatic: false });
+          const trimmedAfter = after.trim();
+          if (trimmedAfter) {
+            if (frame.pendingRecord.isTypedef) {
+              const m = /([A-Za-z_][A-Za-z_0-9]*)\s*$/.exec(trimmedAfter);
+              if (m && !SKIP_WORDS.has(m[1])) {
+                const nameIdx = i + 1 + after.lastIndexOf(m[1]);
+                const pos = lineColAt(lineStarts, nameIdx);
+                addDef({ name: m[1], kind: 'definition', line: pos.line, col: pos.col, endLine: pos.line, isFunction: false, isStatic: false });
+              }
+            } else if (inGlobalScope()) {
+              if (trimmedAfter) {
+                scanTopLevelVarDefs(trimmedAfter, i + 1 + after.indexOf(trimmedAfter), frame.pendingRecord);
+                if (semiIdx !== -1) handledVarSemis.add(semiIdx);
+              }
+            }
           }
         }
         if (inDeclContainer()) {
@@ -320,27 +511,13 @@ function parseSource(text, filePath = '') {
               const pos = lineColAt(lineStarts, idx);
               addDef({ name: tm[1], kind: 'definition', line: pos.line, col: pos.col, endLine: pos.line, isFunction: false, isStatic: false });
             }
-          } else if (!/[()]/.test(trimmed) || /=/.test(trimmed)) {
-            // Top-level variable definition or extern declaration.
-            const lhs = trimmed.split('=')[0].trim();
-            const vm = /([A-Za-z_][A-Za-z_0-9]*)\s*(?:\[[^\]]*\])*\s*$/.exec(lhs);
-            if (vm && !SKIP_WORDS.has(vm[1])) {
-              const idx = stmtStart + stmt.indexOf(lhs) + lhs.lastIndexOf(vm[1]);
-              const pos = lineColAt(lineStarts, idx);
-              const isExtern = /\bextern\b/.test(lhs);
-              const isStatic = /\bstatic\b/.test(lhs);
-              addDef({
-                name: vm[1],
-                kind: isExtern ? 'declaration' : 'definition',
-                line: pos.line,
-                col: pos.col,
-                endLine: pos.line,
-                isFunction: false,
-                isStatic
-              });
-            }
+          } else if (!handledVarSemis.has(i) && (!/[()]/.test(trimmed) || /=/.test(trimmed))) {
+            // Top-level variable definition(s) or extern declaration(s).
+            scanTopLevelVarDefs(trimmed, stmtStart + stmt.indexOf(trimmed), initFlags || undefined);
           }
         }
+        handledVarSemis.delete(i);
+        if (inGlobalScope()) initFlags = null;
         stmtStart = i + 1;
       }
       i += 1;
@@ -350,25 +527,27 @@ function parseSource(text, filePath = '') {
     if (inDeclContainer() && ch === '(') {
       // Check if an identifier immediately precedes '('
       const beforeRaw = clean.slice(stmtStart, i).trimEnd();
-      const before = beforeRaw.replace(/^(?:public|private|protected)\s*:\s*/, '');
+      const before = beforeRaw.replace(/^\s*(?:public|private|protected)\s*:\s*/, '');
       const accessOffset = beforeRaw.length - before.length;
       const fnMatch = /([A-Za-z_][A-Za-z_0-9]*)\s*$/.exec(before);
-      if (fnMatch && !SKIP_WORDS.has(fnMatch[1]) && !CONTROL_WORDS.has(fnMatch[1])) {
+      const isCompilerAttr = fnMatch && /^(?:__attribute__|__declspec|__asm__|alignas|decltype)$/.test(fnMatch[1]);
+      if (fnMatch && !SKIP_WORDS.has(fnMatch[1]) && !CONTROL_WORDS.has(fnMatch[1]) && !isCompilerAttr) {
         const prefix = before.slice(0, fnMatch.index).trim();
-        // Require a return type / qualifier before the function name and avoid assignments / macro invocations without types.
-        if (prefix && !/[=;{}]/.test(prefix)) {
+        const topFrame = braceStack.length > 0 ? braceStack[braceStack.length - 1] : null;
+        const allowNoPrefix = Boolean(topFrame && topFrame.kind === 'type' && topFrame.name &&
+          fnMatch[1] === topFrame.name && !/[=;{}]/.test(before));
+        // Require a return type / qualifier before the function name (except constructors in class/struct bodies).
+        if ((prefix || allowNoPrefix) && !/[=;{}]/.test(prefix)) {
           const parenEnd = findMatchingParenEnd(clean, i);
           if (parenEnd !== -1) {
-            const afterParen = nextNonSpace(clean, parenEnd + 1);
-            const trailing = clean[afterParen];
-            // Support optional trailing const / override / noexcept / attributes before { or ;
-            const rest = clean.slice(parenEnd + 1, Math.min(len, parenEnd + 80));
-            const restMatch = /^\s*(?:const\b|volatile\b|override\b|final\b|noexcept(?:\([^)]*\))?\s*)*([;{])/.exec(rest);
-            if (trailing === '{' || trailing === ';' || restMatch) {
+            const termIdx = advanceFnSuffix(parenEnd + 1);
+            if (termIdx !== -1 && (clean[termIdx] === '{' || clean[termIdx] === ';')) {
               const nameIdx = stmtStart + accessOffset + before.lastIndexOf(fnMatch[1]);
               const pos = lineColAt(lineStarts, nameIdx);
               const isStatic = /\bstatic\b/.test(prefix);
-              pendingFn = { name: fnMatch[1], line: pos.line, col: pos.col, isStatic, headerEnd: parenEnd + 1 };
+              pendingFn = { name: fnMatch[1], line: pos.line, col: pos.col, isStatic, headerEnd: termIdx };
+              i = termIdx;
+              continue;
             }
             i = parenEnd + 1;
             continue;
@@ -461,6 +640,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
   let status = { state: 'idle', indexed: 0, total: 0 };
   let disposed = false;
   let running = false;
+  let pendingRebuild = false;
   let saveTimer;
   let savePending = false;
 
@@ -625,10 +805,13 @@ function createWorkspaceIndexer(vscode, options = {}) {
   }
 
   async function parseOneUri(uri, cachedMap) {
+    const uriStr = uri.toString();
     try {
       const stat = await vscode.workspace.fs.stat(uri);
-      if (!stat || stat.size > MAX_INDEX_FILE_BYTES) return;
-      const uriStr = uri.toString();
+      if (!stat || stat.size > MAX_INDEX_FILE_BYTES) {
+        files.delete(uriStr);
+        return;
+      }
       const cached = cachedMap?.[uriStr];
       if (cached && cached.mtime === stat.mtime && cached.size === stat.size && cached.parsed) {
         files.set(uriStr, { uri, mtime: stat.mtime, size: stat.size, parsed: cached.parsed });
@@ -639,12 +822,16 @@ function createWorkspaceIndexer(vscode, options = {}) {
       const parsed = parseSource(text, safeRelPath(uri));
       files.set(uriStr, { uri, mtime: stat.mtime, size: stat.size, parsed });
     } catch {
-      // Skip unreadable file.
+      files.delete(uriStr);
     }
   }
 
   async function runIndex(forceRebuild = false) {
-    if (disposed || running) return;
+    if (disposed) return;
+    if (running) {
+      if (forceRebuild) pendingRebuild = true;
+      return;
+    }
     running = true;
     try {
       const uris = await vscode.workspace.findFiles(INCLUDE_GLOB, EXCLUDE_GLOB, MAX_INDEX_FILES);
@@ -673,6 +860,10 @@ function createWorkspaceIndexer(vscode, options = {}) {
       emitStatus({ state: 'ready', indexed: files.size, total: files.size });
     } finally {
       running = false;
+      if (!disposed && pendingRebuild) {
+        pendingRebuild = false;
+        void runIndex(true);
+      }
     }
   }
 
@@ -683,9 +874,20 @@ function createWorkspaceIndexer(vscode, options = {}) {
     if (disposed || !document || !document.uri) return;
     const uriStr = document.uri.toString();
     const text = document.getText();
+    const byteSize = Buffer.byteLength(text, 'utf8');
+    if (byteSize > MAX_INDEX_FILE_BYTES) {
+      if (files.delete(uriStr)) {
+        removeFileFromMaps(uriStr);
+        version += 1;
+        emitStatus({ state: status.state === 'indexing' ? 'indexing' : 'ready', indexed: files.size, total: Math.max(0, files.size) });
+        onDidUpdate();
+        scheduleSave();
+      }
+      return;
+    }
     const parsed = parseSource(text, safeRelPath(document.uri));
     const prev = files.get(uriStr);
-    const entry = { uri: document.uri, mtime: Date.now(), size: Buffer.byteLength(text, 'utf8'), parsed };
+    const entry = { uri: document.uri, mtime: Date.now(), size: byteSize, parsed };
     removeFileFromMaps(uriStr);
     files.set(uriStr, entry);
     indexFileIntoMaps(uriStr, entry);
@@ -770,7 +972,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
       const previewResult = await previewFn(row.location, request, current);
       items.push({
         ...row,
-        navigable: true,
+        navigable: previewResult?.previewState !== 'blocked',
         path: safeRelPath(row.location.uri),
         ...previewResult
       });
@@ -796,7 +998,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
     }));
   }
 
-  function buildIncomingNodes(calleeName, limit, excludeNames, originUriStr, sameFileStaticOnly) {
+  function buildIncomingNodes(calleeName, limit, excludeNames, originUriStr, sameFileStaticOnly, requestUri) {
     const callers = incomingByCallee.get(calleeName) || [];
     const seen = new Set();
     const out = [];
@@ -815,7 +1017,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
           whole: { start: { line: c.line, character: c.col }, end: { line: c.line, character: c.col + c.callerName.length } }
         },
         name: c.callerName,
-        navigable: true,
+        navigable: readableFrom(c.uri, requestUri),
         path: c.path,
         ...(c.count > 1 ? { callCount: c.count } : {}),
         ...(occurrences ? { occurrences } : {})
@@ -824,7 +1026,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
     return out;
   }
 
-  function buildOutgoingNodes(fnDef, limit, excludeNames) {
+  function buildOutgoingNodes(fnDef, limit, excludeNames, requestUri) {
     if (!fnDef) return [];
     const scopeKey = JSON.stringify([fnDef.uriStr, fnDef.line, fnDef.col]);
     const outMap = outgoingByScope.get(scopeKey);
@@ -833,7 +1035,12 @@ function createWorkspaceIndexer(vscode, options = {}) {
     for (const info of outMap.values()) {
       if (excludeNames && excludeNames.has(info.callee)) continue;
       const calleeDefs = defsByName.get(info.callee) || [];
-      const calleeFn = calleeDefs.find(d => d.isFunction && d.kind === 'definition') || calleeDefs.find(d => d.isFunction);
+      const calleeFn = calleeDefs.find(d => d.isFunction && d.uriStr === fnDef.uriStr && d.isStatic) ||
+        calleeDefs.find(d => d.isFunction && d.uriStr === fnDef.uriStr && d.kind === 'definition') ||
+        calleeDefs.find(d => d.isFunction && !d.isStatic && d.kind === 'definition') ||
+        calleeDefs.find(d => d.isFunction && !d.isStatic) ||
+        calleeDefs.find(d => d.isFunction && d.kind === 'definition') ||
+        calleeDefs.find(d => d.isFunction);
       if (!calleeFn) continue;
       if (out.length >= limit) break;
       const occurrences = buildOccurrences(fnDef.uri, info.sites, info.callee.length);
@@ -844,13 +1051,17 @@ function createWorkspaceIndexer(vscode, options = {}) {
           whole: { start: { line: calleeFn.line, character: calleeFn.col }, end: { line: calleeFn.line, character: calleeFn.col + info.callee.length } }
         },
         name: info.callee,
-        navigable: true,
+        navigable: readableFrom(calleeFn.uri, requestUri),
         path: calleeFn.path,
         ...(info.count > 1 ? { callCount: info.count } : {}),
         ...(occurrences ? { occurrences } : {})
       });
     }
     return out;
+  }
+
+  function hasSameFileStaticFn(name, uriStr) {
+    return (defsByName.get(name) || []).some(d => d.isFunction && d.isStatic && d.uriStr === uriStr);
   }
 
   function lookupRelations(request, depth = 1) {
@@ -872,7 +1083,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
         whole: { start: { line: r.line, character: r.col }, end: { line: r.line, character: r.col + symbol.length } }
       },
       name: '',
-      navigable: true,
+      navigable: readableFrom(r.uri, request.uri),
       path: r.path,
       snippet: r.snippet,
       ...(r.scopeKey ? { scope: r.scopeName, scopeKey: r.scopeKey } : {})
@@ -885,7 +1096,8 @@ function createWorkspaceIndexer(vscode, options = {}) {
         if (seenScopes.size >= MAX_DEPTH2_PARENTS) break;
         seenScopes.add(item.scopeKey);
         const exclude = new Set([symbol, item.scope]);
-        const children = buildIncomingNodes(item.scope, MAX_DEPTH2_CHILDREN, exclude, originStr, false);
+        const itemUriStr = item.location.uri.toString();
+        const children = buildIncomingNodes(item.scope, MAX_DEPTH2_CHILDREN, exclude, itemUriStr, hasSameFileStaticFn(item.scope, itemUriStr), request.uri);
         if (children.length) item.scopeChildren = children;
       }
     }
@@ -894,21 +1106,29 @@ function createWorkspaceIndexer(vscode, options = {}) {
     let incomingItems = [];
     let outgoingItems = [];
     if (isKnownFunction) {
-      incomingItems = buildIncomingNodes(symbol, MAX_GROUP, null, originStr, sameFileStatic);
+      incomingItems = buildIncomingNodes(symbol, MAX_GROUP, null, originStr, sameFileStatic, request.uri);
       const targetDef = fnDefs.find(d => d.kind === 'definition') || fnDefs[0];
-      outgoingItems = buildOutgoingNodes(targetDef, MAX_GROUP, null);
+      outgoingItems = buildOutgoingNodes(targetDef, MAX_GROUP, null, request.uri);
 
       if (targetDepth === 2) {
         for (const item of incomingItems.slice(0, MAX_DEPTH2_PARENTS)) {
           const exclude = new Set([symbol, item.name]);
-          const children = buildIncomingNodes(item.name, MAX_DEPTH2_CHILDREN, exclude, originStr, false);
+          const itemUriStr = item.location.uri.toString();
+          const children = buildIncomingNodes(item.name, MAX_DEPTH2_CHILDREN, exclude, itemUriStr, hasSameFileStaticFn(item.name, itemUriStr), request.uri);
           if (children.length) item.children = children;
         }
         for (const item of outgoingItems.slice(0, MAX_DEPTH2_PARENTS)) {
           const exclude = new Set([symbol, item.name]);
+          const itemUriStr = item.location.uri.toString();
+          const itemPos = item.location.range.start;
           const childDefs = defsByName.get(item.name) || [];
-          const childFn = childDefs.find(d => d.isFunction && d.kind === 'definition') || childDefs.find(d => d.isFunction);
-          const children = buildOutgoingNodes(childFn, MAX_DEPTH2_CHILDREN, exclude);
+          const childFn = childDefs.find(d => d.isFunction && d.uriStr === itemUriStr && d.line === itemPos.line && d.col === itemPos.character) ||
+            childDefs.find(d => d.isFunction && d.uriStr === itemUriStr && d.isStatic) ||
+            childDefs.find(d => d.isFunction && d.uriStr === itemUriStr && d.kind === 'definition') ||
+            childDefs.find(d => d.isFunction && !d.isStatic && d.kind === 'definition') ||
+            childDefs.find(d => d.isFunction && d.kind === 'definition') ||
+            childDefs.find(d => d.isFunction);
+          const children = buildOutgoingNodes(childFn, MAX_DEPTH2_CHILDREN, exclude, request.uri);
           if (children.length) item.children = children;
         }
       }

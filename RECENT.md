@@ -1,10 +1,10 @@
 # 最近状态
 
 ## 当前已验证
-- `npm run check`（含 `scripts/pack-vsix.mjs`）通过。
-- `npm test` 34/34 全部通过（涵盖增量索引、`lineSnippets` 去重、`fs.stat` 同步、Relation 分类筛选、2 级子过滤、卡片双击下钻、枚举/类/命名空间解析与 `preIndex` 热切换）。
-- `npm run pack` 生成 `dist/source-insight-panels-1.1.0.vsix`（64,820 字节，18 项条目）及 `dist/SHA256SUMS.txt`，并已在本机安装校验 `alex-pang.source-insight-panels@1.1.0`。
-- 注：本轮运行 `test/run-vscode-smoke.ps1` 时因本机 VS Code 后台正在执行 Inno Setup 更新（`vscode-updating` 互斥锁）未能启动新测试窗口，待现有 VS Code 窗口重启完成更新后可随时补跑复验。
+- `npm run check`（含 `src/`、`media/`、`scripts/`、`test/`、`test/acceptance/`）全部通过。
+- `npm test` 38/38 全部通过（新增覆盖 `extern "C"`、C++ 修饰符/纯虚/`default`/`delete`/尾置返回类型、构造函数初始化列表、CRLF/raw string、多变量与 `static`/`extern` 隔离、超大文件淘汰、`rebuild()` 排队、不透明 `symbolId` 与竞态保护、`onDidRenameFiles`、`autoOpener` 重试与并发守卫、`setFontSize` 作用域及同符号保留筛选）。
+- 已完成两轮独立只读代码审阅并闭环全部高/中危问题（含 `extern struct` 重复定义回归）。
+- 注：本轮未启动隔离 VS Code Extension Development Host 重跑 `test/run-vscode-smoke.ps1` 与 `test/acceptance/run.ps1 -Ui`。
 
 ## 下一步
-- 持续迭代功能与维护。
+- 视需要补跑隔离 VS Code 冒烟与 `clangd` UI 验收（`webview-acceptance.cjs` 已对齐当前选择器）。

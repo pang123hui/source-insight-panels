@@ -15,9 +15,11 @@ function clampFontSize(value) {
   return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, Math.round(value)));
 }
 
+const FILE_EXT_RE = /\.(c|h|cpp|hpp|cc|hh|cxx|hxx|inc|cu|cuh)$/i;
+
 function detectLocale(vscode) {
   const lang = String(vscode?.env?.language || '').trim().toLowerCase();
-  if (!lang) return 'zh';
+  if (!lang) return 'en';
   if (lang.startsWith('zh')) return 'zh';
   if (lang.startsWith('ja')) return 'ja';
   return 'en';
@@ -148,14 +150,16 @@ function caretRequest(editor) {
   if (!symbol || symbol.length > 200 || KEYWORDS.has(symbol)) return;
   const position = word.start;
   return { key: JSON.stringify([document.uri.toString(), document.version, position.line, position.character]),
+    symbolId: JSON.stringify([document.uri.toString(), position.line, position.character, symbol]),
     uri: document.uri, position, symbol, languageId: document.languageId };
 }
 
-function html(webview, vscode, root) {
+function html(webview, vscode, root, initialFontSize = DEFAULT_FONT_SIZE) {
   const style = webview.asWebviewUri(vscode.Uri.joinPath(root, 'media', 'panel.css'));
   const script = webview.asWebviewUri(vscode.Uri.joinPath(root, 'media', 'panel.js'));
   const locale = detectLocale(vscode);
   const L = EXT_I18N[locale] || EXT_I18N.en;
+  const fontText = String(clampFontSize(initialFontSize));
   const ctxTitle = 'Context Window' + (L.ctxSub ? ' <span>' + L.ctxSub + '</span>' : '');
   const relTitle = 'Relation Window' + (L.relSub ? ' <span>' + L.relSub + '</span>' : '');
   return '<!doctype html><html lang="' + L.htmlLang + '" data-locale="' + locale + '"><head><meta charset="utf-8">' +
@@ -168,7 +172,7 @@ function html(webview, vscode, root) {
     '<header><h2 id="context-title">' + ctxTitle + '</h2><div class="tools">' +
     '<div class="toggle" role="group" aria-label="' + L.fontGroup + '">' +
     '<button id="font-dec" type="button" title="' + L.fontDecTitle + '" aria-label="' + L.fontDecAria + '">A-</button>' +
-    '<button id="font-reset" type="button" title="' + L.fontResetTitle + '" aria-label="' + L.fontResetAria + '">14</button>' +
+    '<button id="font-reset" type="button" title="' + L.fontResetTitle + '" aria-label="' + L.fontResetAria + '">' + fontText + '</button>' +
     '<button id="font-inc" type="button" title="' + L.fontIncTitle + '" aria-label="' + L.fontIncAria + '">A+</button></div>' +
     '<button id="index-status" type="button" class="index-badge" title="' + L.indexTitle + '" aria-label="' + L.indexAria + '">' + L.indexReady + '</button>' +
     '<button id="back" type="button" title="' + L.backTitle + '" aria-label="' + L.backTitle + '" disabled>←</button>' +
@@ -224,12 +228,28 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
       let snapshot = { revision: -1, status: 'idle', symbol: '' };
       let targets = new Map();
       let previewWindows = new Map();
+      const symbolIdMap = new Map();
+      let nextSymbolId = 0;
       const history = [];
       let historyIndex = -1;
       let lastEditor = vscode.window.activeTextEditor;
       const disposables = [];
       const webview = view.webview;
       webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'media')] };
+
+      function opaqueSymbolId(rawKey) {
+        if (!rawKey) return '';
+        let id = symbolIdMap.get(rawKey);
+        if (!id) {
+          if (symbolIdMap.size >= 64) {
+            const oldest = symbolIdMap.keys().next().value;
+            symbolIdMap.delete(oldest);
+          }
+          id = 's' + (++nextSymbolId);
+          symbolIdMap.set(rawKey, id);
+        }
+        return id;
+      }
 
       let refresh;
       const model = suppliedModel || createModel(vscode, {
@@ -311,6 +331,7 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
         void Promise.resolve(webview.postMessage({
           type: 'snapshot',
           ...snapshot,
+          symbolId: opaqueSymbolId(snapshot.symbolId),
           pinned,
           depth: relationDepth,
           fontSize: currentFontSize,
@@ -458,6 +479,7 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
           if (!view.visible || snapshot.revision !== revision) return;
           const drillReq = {
             key: JSON.stringify([document.uri.toString(), document.version ?? 0, symPos.line, symPos.character]),
+            symbolId: JSON.stringify([document.uri.toString(), symPos.line, symPos.character, symbol]),
             uri: document.uri,
             position: symPos,
             symbol,
@@ -506,12 +528,19 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
           currentFontSize = clampFontSize(message.fontSize);
           sendFontSize();
           try {
-            const cfg = vscode.workspace?.getConfiguration?.('sourceInsightPanels');
+            const scope = activeRequest?.uri || lastEditor?.document?.uri;
+            const cfg = vscode.workspace?.getConfiguration?.('sourceInsightPanels', scope);
             if (cfg && typeof cfg.update === 'function') {
-              void Promise.resolve(cfg.update('fontSize', currentFontSize, vscode.ConfigurationTarget?.Global)).catch(() => {});
+              const info = typeof cfg.inspect === 'function' ? cfg.inspect('fontSize') : undefined;
+              const target = info?.workspaceFolderValue !== undefined && scope
+                ? vscode.ConfigurationTarget?.WorkspaceFolder
+                : info?.workspaceValue !== undefined
+                  ? vscode.ConfigurationTarget?.Workspace
+                  : vscode.ConfigurationTarget?.Global;
+              void Promise.resolve(cfg.update('fontSize', currentFontSize, target)).catch(() => {});
             }
           } catch {
-            // Ignore if global configuration cannot be updated.
+            // Ignore if configuration cannot be updated.
           }
           return;
         }
@@ -597,22 +626,24 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
         for (const disposable of disposables) disposable.dispose();
       }));
       // Set HTML after the ready listener exists.
-      webview.html = html(webview, vscode, extensionUri);
+      webview.html = html(webview, vscode, extensionUri, currentFontSize);
     }
   };
 }
 
 function createAutoOpener(vscode) {
   let opened = false;
+  let opening = false;
   return {
     markOpened() { opened = true; },
     async maybeOpen(editor) {
-      if (opened || !isSupportedEditor(editor)) return;
+      if (opened || opening || !isSupportedEditor(editor)) return;
       const enabled = vscode.workspace?.getConfiguration?.('sourceInsightPanels')?.get('autoOpen', true) !== false;
       if (!enabled) return;
-      opened = true;
+      opening = true;
       try {
         await vscode.commands.executeCommand(VIEW + '.focus');
+        opened = true;
         if (editor && !editor.document.isClosed) {
           await vscode.window.showTextDocument(editor.document, {
             viewColumn: editor.viewColumn,
@@ -622,6 +653,8 @@ function createAutoOpener(vscode) {
         }
       } catch {
         // Ignore auto-open failures so editor navigation is never disrupted.
+      } finally {
+        opening = false;
       }
     }
   };
@@ -703,7 +736,7 @@ function activate(context, testVscode) {
     context.subscriptions.push(vscode.workspace.onDidCreateFiles(e => {
       if (!indexer) return;
       for (const uri of e.files) {
-        if (/\.(c|h|cpp|hpp|cc|hh|cxx|hxx|inc)$/i.test(uri.path || '')) void indexer.updateUri(uri);
+        if (FILE_EXT_RE.test(uri.path || '')) void indexer.updateUri(uri);
       }
     }));
   }
@@ -711,6 +744,15 @@ function activate(context, testVscode) {
     context.subscriptions.push(vscode.workspace.onDidDeleteFiles(e => {
       if (!indexer) return;
       for (const uri of e.files) indexer.removeUri(uri);
+    }));
+  }
+  if (typeof vscode.workspace.onDidRenameFiles === 'function') {
+    context.subscriptions.push(vscode.workspace.onDidRenameFiles(e => {
+      if (!indexer) return;
+      for (const { oldUri, newUri } of e.files) {
+        indexer.removeUri(oldUri);
+        if (safeUri(newUri) && FILE_EXT_RE.test(newUri.path || '')) void indexer.updateUri(newUri);
+      }
     }));
   }
   void autoOpener.maybeOpen(vscode.window.activeTextEditor);

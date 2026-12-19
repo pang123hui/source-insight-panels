@@ -277,7 +277,7 @@ function metrics() {
   };
 }
 
-function applyFontSize(next, notifyHost = false) {
+function applyFontSize(next, notifyHost = false, redraw = true) {
   fontSize = clampFontSize(next);
   const lineSize = Math.max(10, fontSize - 1);
   const subSize = Math.max(10, fontSize - 3);
@@ -292,7 +292,7 @@ function applyFontSize(next, notifyHost = false) {
   if (fontIncButton) fontIncButton.disabled = fontSize >= MAX_FONT_SIZE;
   saveState({ fontSize });
   if (notifyHost) host.postMessage({ type: 'setFontSize', fontSize });
-  if (snapshot.relations?.groups) drawRelation();
+  if (redraw && snapshot.relations?.groups) drawRelation();
 }
 
 function saveState(patch) {
@@ -1208,7 +1208,11 @@ window.addEventListener('message', event => {
     return;
   }
   if (incoming.type !== 'snapshot' || incoming.revision < snapshot.revision) return;
-  const newSymbol = incoming.revision !== snapshot.revision;
+  const newRevision = incoming.revision !== snapshot.revision;
+  const hasSymbolId = typeof incoming.symbolId === 'string' && typeof snapshot.symbolId === 'string';
+  const newSymbol = hasSymbolId
+    ? incoming.symbolId !== snapshot.symbolId
+    : (newRevision && incoming.symbol !== snapshot.symbol);
   if (newSymbol) {
     filterText = '';
     activeGroupFilter = 'all';
@@ -1219,8 +1223,10 @@ window.addEventListener('message', event => {
     depth = incoming.depth;
     saveState({ depth });
   }
-  if (typeof incoming.fontSize === 'number' && incoming.fontSize !== fontSize) {
-    applyFontSize(incoming.fontSize, false);
+  let fontChanged = false;
+  if (typeof incoming.fontSize === 'number' && clampFontSize(incoming.fontSize) !== fontSize) {
+    applyFontSize(incoming.fontSize, false, false);
+    fontChanged = true;
   }
   const nextContext = incoming.context ? JSON.stringify(incoming.context) : '';
   const nextRelations = incoming.relations ? JSON.stringify(incoming.relations) : '';
@@ -1231,7 +1237,7 @@ window.addEventListener('message', event => {
     drawContext();
     if (newSymbol) context.scrollTop = 0;
   }
-  if (newSymbol || nextRelations !== relationCache) {
+  if (newSymbol || fontChanged || nextRelations !== relationCache) {
     relationCache = nextRelations;
     drawRelation();
     if (newSymbol) relation.scrollTop = 0;

@@ -267,7 +267,10 @@ function createModel(vscode, options = {}) {
         const text = bounded(document.lineAt(i).text, MAX_LINE_CHARS);
         const selected = i === line;
         const hits = selected ? [...text.matchAll(/[A-Za-z_][A-Za-z_0-9]*/g)].filter(match => match[0] === symbol) : [];
-        const hit = (range.start.character < MAX_LINE_CHARS && hits.find(match => match.index === range.start.character)) || hits[0];
+        const hasCol = Number.isInteger(range.start.character) && range.start.character >= 0;
+        const hit = hasCol
+          ? (range.start.character < MAX_LINE_CHARS ? hits.find(match => match.index === range.start.character) : undefined)
+          : hits[0];
         lines.push({ line: i + 1, text, selected,
           highlight: hit ? [hit.index, hit.index + hit[0].length] : undefined });
       }
@@ -568,8 +571,7 @@ function createModel(vscode, options = {}) {
         if (idx && idx.items.length > 0) {
           if (key === 'incoming' || key === 'outgoing') {
             for (const item of lsp.items) {
-              const match = idx.items.find(x => x.name === item.name && x.path === item.path) ||
-                idx.items.find(x => x.name === item.name);
+              const match = idx.items.find(x => x.name === item.name && x.path === item.path);
               if (match) {
                 if (!item.occurrences?.length && match.occurrences?.length) {
                   item.occurrences = match.occurrences;

@@ -76,29 +76,24 @@ async function runDriver(){
       assert(ratio>0.51 && ratio<0.57);
       const source=await context.innerText();
       const beforeText=await relation.locator('.symbol').innerText();
-      const refs=relation.locator('.reference-child');
-      assert(await refs.count()>=3);
-      await f.locator('#graph').click();
       await relation.locator('svg.graph').waitFor();
       assert.match(await relation.locator('.graph-root .title').first().textContent(),/level/);
       assert((await relation.locator('path.reference-edge').count())>0);
-      const graphLabels=await relation.locator('.graph-node .title').allTextContents();
-      assert.deepEqual(graphLabels.filter(s=>s.startsWith('measure')), ['measure · 2 处']);
-      assert(!(await relation.locator('.graph-node .sub').allTextContents()).some(s=>/调用/.test(s)));
+      const graphLabels=await relation.locator('.graph-card .title').allTextContents();
+      assert(graphLabels.some(s=>s.startsWith('measure')), 'Expected measure card in graph');
+      assert(graphLabels.some(s=>s.startsWith('publish')), 'Expected publish card in graph');
+      const measureCard=relation.locator('.graph-card.kind-ref').filter({has: relation.locator('.title', {hasText: /^measure/})});
+      assert((await measureCard.locator('.card-line').count())>=2, 'Expected grouped reference lines in measure card');
+      assert((await relation.locator('.graph-card.kind-call').count())===0, 'C field must not render as call card');
       const svg=await relation.locator('svg.graph').boundingBox();
       const rightPane=await relation.boundingBox();
       assert(svg && rightPane && svg.x+svg.width<=rightPane.x+rightPane.width+1, 'Graph peers must fit the actual right pane');
       assert.equal(await context.innerText(),source);
       assert.equal(await relation.locator('.symbol').innerText(),beforeText);
       await page.screenshot({path:path.join(run,'member-graph.png'),timeout:5000});
-      await f.locator('#list').click();
-      await refs.first().waitFor();
-      assert.equal(await relation.locator('.symbol').innerText(),beforeText);
-      assert.equal(await context.innerText(),source);
-      await page.screenshot({path:path.join(run,'member-list.png'),timeout:5000});
       await context.locator('button.jump').first().click();
       member={left:right.x>left.x,ratio,height,panelHeadingY:left.y};
-      const result={ok:true, name:phase, geometry:member, validation:'Actual bottom columns, exact C identifier highlight, true grouped refs without fake call labels, fitted graph and list preserve left content, click source jump'};
+      const result={ok:true, name:phase, geometry:member, validation:'Actual bottom columns, exact C identifier highlight, true grouped ref cards without fake call cards, fitted graph preserves left content, click source jump'};
       checks.push(result);save(phase+'.ack.json',result);
     }else if(phase==='same-name'){
       await until('actual right editor and relations after same-name switch',async()=>{
@@ -111,14 +106,13 @@ async function runDriver(){
       checks.push(result);save(phase+'.ack.json',result);
     }else if(phase==='type'){
       await f.locator('#refresh').click();
-      await until('type shows actual base and derived list',async()=>{
+      await until('type shows actual base and derived nodes',async()=>{
         const t=await relation.innerText();return t.includes('Device')&&t.includes('AdvancedSensor');
       });
-      await f.locator('#graph').click();
       await relation.locator('svg.graph').waitFor();
-      const labels=await relation.locator('.graph-node .title').allTextContents();
+      const labels=await relation.locator('.graph-card .title').allTextContents();
       assert(labels.includes('Device')&&labels.includes('AdvancedSensor'));
-      const result={ok:true,name:phase,validation:'Actual C++ base and derived nodes in list and graph'};
+      const result={ok:true,name:phase,validation:'Actual C++ base and derived nodes in relation graph'};
       checks.push(result);save(phase+'.ack.json',result);
     }else{throw Error('Unsupported phase: '+phase);}
   }

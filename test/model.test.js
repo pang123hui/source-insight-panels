@@ -1664,3 +1664,346 @@ test('activate hot-toggles workspace indexer when sourceInsightPanels.preIndex c
   await until(() => posted.some(m => m.type === 'indexStatus' && m.state === 'off'), 'hot disabled');
   for (const s of subs) s.dispose();
 });
+
+test('parseSource and sanitizeSource handle extern C, C++ qualifiers, ctor initializers, raw/CRLF strings, and global initializers', () => {
+  const { sanitizeSource } = require('../src/indexer');
+  const crlfStr = 'const char *s = "hello\\\r\nvoid fake_fn(void) {}";\r\nvoid real_fn(void) {}';
+  assert(!sanitizeSource(crlfStr).includes('fake_fn'));
+
+  const rawStr = 'const char *r = R"(has "unbalanced quote fake_raw())";\nconst wchar_t *wr = LR"(wide "unbalanced fake_wraw())";\nvoid after_raw(void) {}';
+  const rawParsed = parseSource(rawStr, 'raw.cpp');
+  assert(!rawParsed.defs.some(d => d.name === 'fake_raw' || d.name === 'fake_wraw'));
+  assert(rawParsed.defs.some(d => d.name === 'after_raw' && d.isFunction));
+
+  const code = [
+    'extern "C" /* cmt */ {',
+    '  void c_api(void) { c_helper(); }',
+    '}',
+    'void c_helper(void) {}',
+    'class Foo {',
+    'public:',
+    '  DISALLOW_COPY_AND_ASSIGN(Foo);',
+    '  Foo(int v) : x(v), y(0) { init_a(); }',
+    '  Foo() : x{1} { init_b(); }',
+    '  Foo(const Foo&) = delete;',
+    '  virtual void draw() = 0;',
+    '  virtual void reset() const = 0;',
+    '  int get() const { return x; }',
+    '  int calc() const noexcept { return x; }',
+    '  int run() const override { return x; }',
+    '  int ref() & { return x; }',
+    '  struct Inner { int m; } field_var;',
+    '  int x; int y;',
+    '};',
+    'auto trailing_fn(int a) -> int { return a; }',
+    'auto arrow_decl(T* p) -> decltype(p->x, int{}) { c_helper(); return 0; }',
+    'void attr_fn(void) __attribute__((used)) { c_helper(); }',
+    'int g1 = 1, g2 = 2;',
+    'int a_var = 1, b_var = { 2, 3 }, c_var = 4;',
+    'int sh_a = 1 << 2, sh_b = 3;',
+    'bool cmp_a = (a_var < b_var), cmp_b = true;',
+    'const int tbl[] = { 1, 2, 3 };',
+    'const char *buf[buf];',
+    'struct S { int m; } s1 = { 1 }, s2 = { 2 };',
+    'static struct St { int m; } st1 = { 1 }, st2 = { 2 };',
+    'extern struct Ex { int m; } ex1, ex2;',
+    'static int init_a = { 1 }, init_b = 2;'
+  ].join('\n');
+  const parsed = parseSource(code, 'modern.cpp');
+  for (const fn of ['c_api', 'c_helper', 'Foo', 'draw', 'reset', 'get', 'calc', 'run', 'ref', 'trailing_fn', 'arrow_decl', 'attr_fn']) {
+    assert(parsed.defs.some(d => d.name === fn && d.isFunction), 'Missing fn: ' + fn);
+  }
+  assert(!parsed.defs.some(d => d.name === 'DISALLOW_COPY_AND_ASSIGN'));
+  assert(!parsed.defs.some(d => d.name === '__attribute__'));
+  assert(!parsed.defs.some(d => d.name === 'y' && d.isFunction));
+  assert(!parsed.defs.some(d => d.name === 'x' && d.isFunction));
+  assert(!parsed.defs.some(d => d.name === 'field_var'));
+  assert(parsed.calls.some(call => call.callee === 'c_helper' && parsed.scopes[call.callerIdx]?.name === 'c_api'));
+  assert(parsed.calls.some(call => call.callee === 'c_helper' && parsed.scopes[call.callerIdx]?.name === 'arrow_decl'));
+  assert(parsed.calls.some(call => call.callee === 'init_a' && parsed.scopes[call.callerIdx]?.name === 'Foo'));
+  assert(parsed.calls.some(call => call.callee === 'init_b' && parsed.scopes[call.callerIdx]?.name === 'Foo'));
+  for (const g of ['g1', 'g2', 'a_var', 'b_var', 'c_var', 'sh_a', 'sh_b', 'cmp_a', 'cmp_b', 'tbl', 'buf', 's1', 's2', 'st1', 'st2', 'ex1', 'ex2', 'init_a', 'init_b']) {
+    assert(parsed.defs.some(d => d.name === g && !d.isFunction), 'Missing global var: ' + g);
+  }
+  assert.equal(parsed.defs.find(d => d.name === 'buf')?.col, 12);
+  assert.equal(parsed.defs.find(d => d.name === 'st1')?.isStatic, true);
+  assert.equal(parsed.defs.find(d => d.name === 'st2')?.isStatic, true);
+  assert.deepEqual(parsed.defs.filter(d => d.name === 'ex1').map(d => d.kind), ['declaration']);
+  assert.deepEqual(parsed.defs.filter(d => d.name === 'ex2').map(d => d.kind), ['declaration']);
+  assert.equal(parsed.defs.find(d => d.name === 'init_a')?.isStatic, true);
+  assert.equal(parsed.defs.find(d => d.name === 'init_b')?.isStatic, true);
+});
+
+test('indexer isolates static callees, evicts oversized files, and queues rebuild during active scan', async () => {
+  const fileA = uri('/root/mod_a.c');
+  const fileB = uri('/root/mod_b.c');
+  let textA = 'static void helper(void) {}\nvoid entry_a(void) { helper(); }\n';
+  const textB = 'static void helper(void) {}\nvoid entry_b(void) { helper(); }\n';
+  let sizeA = Buffer.byteLength(textA, 'utf8');
+  let scanGate = null;
+  let findCalls = 0;
+  const vs = {
+    workspace: {
+      textDocuments: [],
+      findFiles: async () => {
+        findCalls += 1;
+        if (scanGate && findCalls === 1) await scanGate.promise;
+        return [fileA, fileB];
+      },
+      asRelativePath: u => u.path.replace(/^\/root\//, ''),
+      fs: {
+        stat: async u => (u.toString() === fileA.toString() ? { mtime: 10, size: sizeA } : { mtime: 10, size: Buffer.byteLength(textB, 'utf8') }),
+        readFile: async u => Buffer.from(u.toString() === fileA.toString() ? textA : textB, 'utf8')
+      }
+    },
+    Uri: { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) }
+  };
+
+  // Queue rebuild while initial scan is running.
+  scanGate = deferred();
+  const indexer = createWorkspaceIndexer(vs);
+  indexer.start();
+  await tick(5);
+  await indexer.rebuild();
+  scanGate.resolve();
+  await until(() => findCalls >= 2 && indexer.getStatus().state === 'ready', 'queued rebuild did not run');
+
+  // Outgoing static callee from entry_b must point to mod_b.c, not mod_a.c.
+  const relB = indexer.lookupRelations(request(fileB, 'entry_b', 'c'));
+  assert.equal(relB.groups.outgoing.items[0].path, 'mod_b.c');
+
+  // Oversized updateDocument removes stale entries from index.
+  const hugeText = 'void entry_a(void) {}\n' + ' '.repeat(1024 * 1024 + 16);
+  indexer.updateDocument({ ...document(fileA, 'c', ['']), getText: () => hugeText });
+  assert.equal(indexer.lookupRelations(request(fileA, 'entry_a', 'c')), null);
+
+  // Oversized parseOneUri removes stale entries from index.
+  sizeA = 1024 * 1024 + 100;
+  await indexer.updateUri(fileA);
+  assert.equal(indexer.lookupRelations(request(fileA, 'entry_a', 'c')), null);
+  indexer.dispose();
+});
+
+test('model avoids cross-file merge by name, avoids wrong comment highlight, and marks blocked index preview unnavigable', async () => {
+  const fileA = uri('/root/one.c');
+  const fileB = uri('/root/two.c');
+  const docA = document(fileA, 'c', ['/* tick */ void real_sym(void) {}']);
+  const x = host({
+    'vscode.executeDefinitionProvider': [location(fileA, 0, 16)]
+  }, [docA]);
+  // Symbol 'tick' appears in comment at col 3, NOT at col 16 -> must not falsely highlight comment token.
+  const ctxRes = await createModel(x).context({ ...request(fileA, 'tick', 'c') });
+  assert.equal(ctxRes.items[0].lines[0].highlight, undefined);
+
+  // mergeRelationGroups must not attach fileB occurrences to fileA item sharing the same name.
+  const idx = {
+    getVersion: () => 1,
+    lookupRelations: () => ({
+      groups: {
+        incoming: {
+          state: 'ok',
+          items: [{
+            name: 'worker',
+            path: '/root/two.c',
+            location: location(fileB, 2, 0),
+            occurrences: [{ location: location(fileB, 5, 2), line: 6 }],
+            children: [{ name: 'only_in_b', path: '/root/two.c', location: location(fileB, 1, 0), navigable: true }]
+          }]
+        },
+        outgoing: { state: 'ok', items: [] },
+        references: { state: 'ok', items: [] },
+        supertypes: { state: 'ok', items: [] },
+        subtypes: { state: 'ok', items: [] }
+      }
+    })
+  };
+  const y = host({
+    'vscode.prepareCallHierarchy': [hierarchy(fileA, 0, 'tick')],
+    'vscode.provideIncomingCalls': () => [{ from: hierarchy(fileA, 4, 'worker') }],
+    'vscode.provideOutgoingCalls': () => []
+  });
+  const relRes = await createModel(y, { indexer: idx }).relations(request(fileA, 'tick', 'c'));
+  assert.equal(relRes.groups.incoming.items[0].occurrences, undefined);
+  assert.equal(relRes.groups.incoming.items[0].children, undefined);
+
+  // Blocked index preview must report navigable: false.
+  const remote = { ...uri('/root/remote.c', 'vscode-remote'), authority: 'ssh-remote+A' };
+  const outside = { ...uri('/root/outside.c', 'vscode-remote'), authority: 'ssh-remote+B' };
+  const blockedIdx = {
+    getVersion: () => 1,
+    lookupContext: async (req, previewFn, cur) => {
+      const p = await previewFn(location(outside, 0, 0), req, cur);
+      return { items: [{ location: location(outside, 0, 0), kinds: ['definition'], navigable: p.previewState !== 'blocked', path: outside.path, ...p }], source: 'index' };
+    }
+  };
+  const z = host({}, []);
+  const fastCtx = await createModel(z, { indexer: blockedIdx }).fastContext(request(remote, 'tick', 'c'));
+  assert.equal(fastCtx.items[0].navigable, false);
+  assert.equal(fastCtx.items[0].previewState, 'blocked');
+});
+
+test('detectLocale defaults to en, autoOpener retries after failure, fontSize respects workspace target, and panel keeps filter on same symbol', async () => {
+  assert.equal(detectLocale({ env: { language: '' } }), 'en');
+  assert.equal(detectLocale({}), 'en');
+
+  // autoOpener retries after an early command failure and guards concurrent calls.
+  let attempts = 0;
+  const openGate = deferred();
+  const opener = createAutoOpener({
+    commands: {
+      executeCommand: async () => {
+        attempts += 1;
+        if (attempts === 1) throw Error('not ready');
+        await openGate.promise;
+      }
+    },
+    workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
+    window: { showTextDocument: async () => {} }
+  });
+  const ed = { document: document(a, 'c', ['int x;']), viewColumn: 1, selection: { active: pos(0, 4) } };
+  await opener.maybeOpen(ed);
+  const p1 = opener.maybeOpen(ed);
+  const p2 = opener.maybeOpen(ed);
+  openGate.resolve();
+  await Promise.all([p1, p2]);
+  assert.equal(attempts, 2);
+
+  // setFontSize updates Workspace target when workspaceValue is set, initial HTML reflects fontSize,
+  // and snapshot.symbolId stays opaque (never leaks file URI).
+  const updates = [];
+  const sentMsgs = [];
+  const inbound = emitter(), dispose = emitter();
+  const vs = host({}, []);
+  vs.Uri = { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) };
+  vs.ConfigurationTarget = { Global: 1, Workspace: 2, WorkspaceFolder: 3 };
+  vs.workspace.onDidChangeTextDocument = () => ({ dispose() {} });
+  vs.workspace.onDidCloseTextDocument = () => ({ dispose() {} });
+  vs.workspace.getConfiguration = () => ({
+    get: (_k, d) => 18 ?? d,
+    inspect: () => ({ workspaceValue: 18 }),
+    update: async (k, v, target) => updates.push([k, v, target])
+  });
+  vs.window = { activeTextEditor: { document: document(a, 'c', ['int tick;']), viewColumn: 1, selection: { active: pos(0, 5) } },
+    onDidChangeTextEditorSelection: () => ({ dispose() {} }), onDidChangeActiveTextEditor: () => ({ dispose() {} }) };
+  const view = {
+    visible: true,
+    onDidChangeVisibility: () => ({ dispose() {} }),
+    onDidDispose: dispose.on,
+    webview: { onDidReceiveMessage: inbound.on, asWebviewUri: u => u.path, cspSource: 'csp', postMessage: async m => sentMsgs.push(m) }
+  };
+  createProvider(vs, uri('/ext'), { context: async () => ({ items: [] }), relations: async () => ({ groups: {} }) }).resolveWebviewView(view);
+  assert.match(view.webview.html, /id="font-reset"[^>]*>18<\/button>/);
+  await inbound.fire({ type: 'ready' });
+  await until(() => sentMsgs.some(m => m.type === 'snapshot' && m.status === 'ready'), 'snapshot ready');
+  const snapMsg = sentMsgs.filter(m => m.type === 'snapshot').at(-1);
+  assert.match(snapMsg.symbolId, /^s\d+$/);
+  assert(!snapMsg.symbolId.includes('/root/a.c'));
+  await inbound.fire({ type: 'setFontSize', fontSize: 20 });
+  assert.deepEqual(updates, [['fontSize', 20, 2]]);
+  await dispose.fire();
+
+  // onDidRenameFiles removes old URI and updates new URI.
+  const renamed = emitter();
+  const removedUris = [];
+  const updatedUris = [];
+  const vsRename = host({}, []);
+  vsRename.Uri = { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) };
+  vsRename.workspace.findFiles = async () => [a];
+  vsRename.workspace.getConfiguration = () => ({ get: (_k, d) => d });
+  vsRename.workspace.onDidSaveTextDocument = () => ({ dispose() {} });
+  vsRename.workspace.onDidRenameFiles = renamed.on;
+  vsRename.workspace.fs.stat = async u => { updatedUris.push(u.path); return { mtime: 1, size: 10 }; };
+  vsRename.workspace.fs.readFile = async u => { removedUris.push(u.path); return Buffer.from('void renamed_fn(void) {}', 'utf8'); };
+  vsRename.commands.registerCommand = () => ({ dispose() {} });
+  vsRename.window = {
+    activeTextEditor: undefined,
+    registerWebviewViewProvider: () => ({ dispose() {} }),
+    onDidChangeActiveTextEditor: () => ({ dispose() {} })
+  };
+  const subs = [];
+  activate({ extensionUri: uri('/ext'), storageUri: undefined, subscriptions: subs }, vsRename);
+  await tick(10);
+  const newFile = uri('/root/renamed.cu');
+  updatedUris.length = 0;
+  await renamed.fire({ files: [{ oldUri: a, newUri: newFile }] });
+  await until(() => updatedUris.includes('/root/renamed.cu'), 'renamed .cu file should be indexed');
+  for (const s of subs) s.dispose();
+
+  // panel.js keeps filterText and activeGroupFilter across revision bump with same symbolId.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const makeEl = (tag, id = '') => {
+    const ls = new Map(), attrs = new Map();
+    const el = {
+      nodeType: 1, tagName: tag, id, _className: '', children: [], parentElement: null,
+      style: { setProperty() {} }, textContent: '', title: '', disabled: false, clientWidth: 640, clientHeight: 400,
+      scrollTop: 0, scrollLeft: 0, value: '',
+      get className() { return this._className; }, set className(v) { this._className = String(v || ''); },
+      classList: {
+        add() {}, remove() {}, toggle() {},
+        contains: n => String(el._className).split(/\s+/).includes(n)
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'class') el._className = String(v); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      append(...nodes) { for (const ch of nodes) if (ch && typeof ch === 'object') { ch.parentElement = this; this.children.push(ch); } },
+      replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+      closest: () => null,
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = node => { for (const ch of node.children) { if (sel.startsWith('.') && ch.classList?.contains(sel.slice(1))) out.push(ch); walk(ch); } };
+        walk(this);
+        return out;
+      },
+      addEventListener(t, fn) { if (!ls.has(t)) ls.set(t, []); ls.get(t).push(fn); },
+      dispatchEvent(ev) { for (const fn of (ls.get(ev.type) || [])) fn.call(this, { button: 0, ...ev, preventDefault() {}, stopPropagation() {} }); }
+    };
+    return el;
+  };
+  const ids = ['splitter', 'context', 'relation', 'index-status', 'back', 'forward', 'pin',
+    'depth-1', 'depth-2', 'font-dec', 'font-reset', 'font-inc', 'rel-filter', 'refresh'];
+  const byId = new Map(ids.map(id => [id, makeEl(id === 'rel-filter' ? 'input' : 'div', id)]));
+  const wLs = new Map();
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'media', 'panel.js'), 'utf8'), {
+    document: {
+      documentElement: { dataset: { locale: 'en' }, style: { setProperty() {} } },
+      querySelector: () => makeEl('main'),
+      getElementById: id => byId.get(id) || null,
+      createElement: t => makeEl(t),
+      createElementNS: (_ns, t) => makeEl(t),
+      createTextNode: t => ({ nodeType: 3, textContent: String(t) })
+    },
+    window: { addEventListener: (t, fn) => { if (!wLs.has(t)) wLs.set(t, []); wLs.get(t).push(fn); }, getSelection: () => ({ removeAllRanges() {} }) },
+    acquireVsCodeApi: () => ({ getState: () => ({}), setState() {}, postMessage() {} }),
+    requestAnimationFrame: () => 0, ResizeObserver: undefined, setTimeout, clearTimeout, console
+  }, { filename: 'media/panel.js' });
+
+  const onMsg = wLs.get('message')[0];
+  const makeSnap = (rev, symbolId, sym, depthVal) => ({
+    data: {
+      type: 'snapshot', revision: rev, symbolId, status: 'ready', symbol: sym, depth: depthVal,
+      context: { items: [] },
+      relations: {
+        name: sym, depth: depthVal,
+        groups: {
+          incoming: { state: 'ok', items: [{ id: 'incoming:0', name: 'caller_keep', path: 'a.c', line: 1, navigable: true }] },
+          outgoing: { state: 'ok', items: [{ id: 'outgoing:0', name: 'callee_hide', path: 'a.c', line: 2, navigable: true }] },
+          references: { state: 'ok', items: [] },
+          supertypes: { state: 'ok', items: [] },
+          subtypes: { state: 'ok', items: [] }
+        }
+      }
+    }
+  });
+  onMsg(makeSnap(1, 'id:root', 'root', 1));
+  const filterBox = byId.get('rel-filter');
+  filterBox.value = 'caller';
+  filterBox.dispatchEvent({ type: 'input' });
+  // Same symbolId with higher revision (e.g., switching 1-Lvl -> 2-Lvl) preserves filter.
+  onMsg(makeSnap(2, 'id:root', 'root', 2));
+  assert.equal(filterBox.value, 'caller');
+  assert(!byId.get('relation').querySelectorAll('.title').some(t => t.textContent === 'callee_hide'));
+  // Different symbolId resets filter.
+  onMsg(makeSnap(3, 'id:other', 'other', 2));
+  assert.equal(filterBox.value, '');
+});

@@ -1,5 +1,14 @@
 # 更新日志
 
+## 未发布 · 2026-12-19
+
+- 修复：预索引解析器支持 `extern "C" { ... }`（含注释间隔）、C++ 尾修饰符（`const`、`volatile`、`override`、`final`、`noexcept(...)`、`&`/`&&`、尾置返回类型 `->` 及 `__attribute__`）、纯虚/`= default`/`= delete` 声明、构造函数成员初始化列表（圆括号与大括号）；排除类内非构造函数宏调用（如 `DISALLOW_COPY_AND_ASSIGN`）与成员结构体字段误报为全局符号。
+- 修复：`sanitizeSource` 正确处理 CRLF 字符串续行（`\\\r\n`）及 C++ 原始字符串（`R"` / `LR"` / `uR"` / `UR"` / `u8R"`）；完善多变量/大括号初始化器解析，保留 `static`/`extern` 属性并避免 `extern struct ...` 重复生成定义/声明及数组长度同名变量列号偏移。
+- 修复：扩展端新增 `onDidRenameFiles` 监听（含 `safeUri` 校验）并对齐 `.cu`/`.cuh` 扩展名；预索引移除超 1 MB 或不可读文件的残留旧条目，支持后台扫描期间 `rebuild()` 排队重跑；关系项与预览项严格校验 `readableFrom` 与同文件 `static` 隔离，合并关系不再仅按函数名跨文件误合并。
+- 修复：高亮与安全边界——预览高亮在存在精确列号时不再回退高亮同行注释/字符串中的同名标识；`symbolId` 改为宿主侧有界不透明 ID 并绑定至 `snapshot` 发布，杜绝向 Webview 泄露绝对路径与切换竞态；同符号刷新或切换 `1级/2级` 保留筛选词、分类与滚动条。
+- 修复：`detectLocale` 空语言回退统一为 `'en'`；初始 HTML `#font-reset` 同步配置字号，`setFontSize` 写入对应的工作区/文件夹/全局配置作用域并避免重复重绘；`autoOpener` 增加并发守卫并允许早期命令失败后重试。
+- 优化：`npm run check` 覆盖 `test/*.js` 与 `test/acceptance/*.cjs` 语法检查；更新 `test/acceptance/webview-acceptance.cjs` 至当前 `svg.graph` / `.graph-card` 选择器。
+
 ## 1.1.0 · 2026-12-16
 
 - 新增：Relation Window 顶部标题栏支持滚动吸顶（`.graph-head`），存在多类关系时自动显示分类快捷筛选标签（`全部 / 被谁调用 / 调用了谁 / 引用 / 继承`）。
