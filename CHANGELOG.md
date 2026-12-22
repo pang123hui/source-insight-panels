@@ -1,5 +1,10 @@
 # 更新日志
 
+## 未发布 · 2026-12-22
+
+- 修复：Context Window 新增混合索引定义补齐——当语言服务仅返回函数/变量/类型声明（或 `definition` 退化指向头文件原型）时，自动从本地预索引补入真实定义并置顶显示（保留 LSP 原始声明槽位并归一退化徽标），同时兼容多行/块注释前缀、模板与 `FUNC(...)` 宏返回类型、`noexcept(...)`/`__attribute__`/`__declspec` 尾修饰符以及 Windows 盘符 URI 规范化。
+- 修复：预索引与 Context 预览统一接入并发/超时受限的 `boundedPreview`，默认隔离跨 `.c/.cpp` 翻译单元的私有 `static` 符号（保留同文件 `static` 与头文件 `static inline`），并修正 `parseSource` 对类型前向声明与带初始化 `extern` 定义的分类。
+
 ## 1.1.1 · 2026-12-19
 
 - 修复：预索引解析器支持 `extern "C" { ... }`（含注释间隔）、C++ 尾修饰符（`const`、`volatile`、`override`、`final`、`noexcept(...)`、`&`/`&&`、尾置返回类型 `->` 及 `__attribute__`）、纯虚/`= default`/`= delete` 声明、构造函数成员初始化列表（圆括号与大括号）；排除类内非构造函数宏调用（如 `DISALLOW_COPY_AND_ASSIGN`）与成员结构体字段误报为全局符号。

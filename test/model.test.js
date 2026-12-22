@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createModel, createQueryRunner, locationOf, isSelectedSymbol, computeBlockCommentState } = require('../src/model');
+const { createModel, createQueryRunner, locationOf, isSelectedSymbol, isDeclarationPreview, normalizeUriKey, computeBlockCommentState } = require('../src/model');
 const { createRefresh } = require('../src/refresh');
 const { activate, caretRequest, clampFontSize, createAutoOpener, createProvider, detectLocale } = require('../src/extension');
 const { createWorkspaceIndexer, parseSource } = require('../src/indexer');
@@ -2006,4 +2006,276 @@ test('detectLocale defaults to en, autoOpener retries after failure, fontSize re
   // Different symbolId resets filter.
   onMsg(makeSnap(3, 'id:other', 'other', 2));
   assert.equal(filterBox.value, '');
+});
+
+test('isDeclarationPreview distinguishes function/extern/forward prototypes from definitions, variables, statements, and macros', () => {
+  const mk = (texts, selectedIdx = 0, startsInBlockComment = false) => ({
+    previewState: 'ok',
+    startsInBlockComment,
+    lines: texts.map((text, idx) => ({ line: idx + 1, text, selected: idx === selectedIdx }))
+  });
+  assert.equal(isDeclarationPreview(mk([
+    'extern int compare_bytes(const unsigned char *p1,',
+    '                         unsigned char byte,',
+    '                         unsigned short len);'
+  ]), 'compare_bytes'), true);
+  // Multi-line return type above selected line
+  assert.equal(isDeclarationPreview(mk([
+    'extern int',
+    'compare_bytes(const unsigned char *p1,',
+    '              unsigned short len);'
+  ], 1), 'compare_bytes'), true);
+  // Preceding Doxygen / block comment (both complete and starting mid-block)
+  assert.equal(isDeclarationPreview(mk([
+    '/**',
+    ' * @brief Compare bytes.',
+    ' */',
+    'int compare_bytes(int a);'
+  ], 3), 'compare_bytes'), true);
+  assert.equal(isDeclarationPreview(mk([
+    ' * continuation of block comment',
+    ' */',
+    'extern int',
+    'compare_bytes(int a);'
+  ], 3, true), 'compare_bytes'), true);
+  // Template return type with comma & AUTOSAR-style FUNC(...) macro return type
+  assert.equal(isDeclarationPreview(mk(['std::pair<int, int> get_pair(void);']), 'get_pair'), true);
+  assert.equal(isDeclarationPreview(mk([
+    'FUNC(Std_ReturnType, RTE_CODE)',
+    'rte_read_val(int *data);'
+  ], 1), 'rte_read_val'), true);
+  assert.equal(isDeclarationPreview(mk(['int compare_bytes(int a);']), 'compare_bytes'), true);
+  assert.equal(isDeclarationPreview(mk(['void init_cfg(int a = 0, const char *p = nullptr);']), 'init_cfg'), true);
+  assert.equal(isDeclarationPreview(mk(['virtual void run() const noexcept(true) = 0;']), 'run'), true);
+  assert.equal(isDeclarationPreview(mk(['void log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));']), 'log_msg'), true);
+  assert.equal(isDeclarationPreview(mk(['void die(void) __declspec(noreturn);']), 'die'), true);
+  assert.equal(isDeclarationPreview(mk(['auto compute(int x) -> int;']), 'compute'), true);
+  assert.equal(isDeclarationPreview(mk(['extern int g_shared_flag;']), 'g_shared_flag'), true);
+  assert.equal(isDeclarationPreview(mk(['struct ForwardNode;']), 'ForwardNode'), true);
+
+  assert.equal(isDeclarationPreview(mk([
+    'int compare_bytes(const unsigned char *p1,',
+    '                  unsigned short len)',
+    '{',
+    '  return 0;',
+    '}'
+  ]), 'compare_bytes'), false);
+  assert.equal(isDeclarationPreview(mk(['extern int g_shared_flag = 0;']), 'g_shared_flag'), false);
+  assert.equal(isDeclarationPreview(mk(['extern int other_var; int g_shared_flag = 1;']), 'g_shared_flag'), false);
+  assert.equal(isDeclarationPreview(mk(['int g_shared_flag = 0;']), 'g_shared_flag'), false);
+  assert.equal(isDeclarationPreview(mk(['int g_shared_flag;']), 'g_shared_flag'), false);
+  assert.equal(isDeclarationPreview(mk(['#define COMPARE_BYTES(a) ((a) + 1)']), 'COMPARE_BYTES'), false);
+  assert.equal(isDeclarationPreview(mk(['typedef void (*compare_bytes)(int);']), 'compare_bytes'), false);
+  assert.equal(isDeclarationPreview(mk(['  return compare_bytes(a, b);']), 'compare_bytes'), false);
+  assert.equal(isDeclarationPreview(mk(['  else compare_bytes(a, b);']), 'compare_bytes'), false);
+  assert.equal(isDeclarationPreview(mk(['  throw compare_bytes(a, b);']), 'compare_bytes'), false);
+  assert.equal(isDeclarationPreview(mk(['  if (ready) compare_bytes(a, b);']), 'compare_bytes'), false);
+  assert.equal(isDeclarationPreview(mk(['  (void)compare_bytes(a, b);']), 'compare_bytes'), false);
+  assert.equal(isDeclarationPreview(mk(['  a * compare_bytes(x)->bar();']), 'compare_bytes'), false);
+});
+
+test('context supplements missing function definitions from pre-index, isolates foreign static, and preserves LSP slots', async () => {
+  const callerUri = uri('/root/src/app_caller.c');
+  const sysCUri = uri('/root/src/sys_utils.c');
+  const sysHUri = uri('/root/src/sys_utils.h');
+  const foreignStaticUri = uri('/root/src/other_mod.c');
+  const inlineHUri = uri('/root/src/inline_util.h');
+  const altDriveHUri = { scheme: 'file', path: '/alt/src/sys_utils.h', toString: () => 'file:///E%3A/alt/src/sys_utils.h' };
+
+  const fullDoc = (u, lines) => ({
+    ...document(u, 'c', lines),
+    getText: () => lines.join('\n')
+  });
+
+  const callerDoc = fullDoc(callerUri, [
+    'static void local_step(void);',
+    'int run_caller(int shared_sym) {',
+    '  int local_x = 0;',
+    '  local_step();',
+    '  return compare_bytes(0, local_x) + foreign_only() + header_inline() + shared_sym;',
+    '}',
+    'static void local_step(void) {',
+    '  return;',
+    '}'
+  ]);
+  const sysCDoc = fullDoc(sysCUri, [
+    'int shared_sym = 42;',
+    'int compare_bytes(const unsigned char *p1,',
+    '                  unsigned short len)',
+    '{',
+    '  return len;',
+    '}',
+    'struct ForwardOnly { int v; };',
+    'extern int initialized_ext = 9;'
+  ]);
+  const sysHDoc = fullDoc(sysHUri, [
+    'extern int compare_bytes(const unsigned char *p1,',
+    '                         unsigned short len);',
+    'extern int foreign_only(void);',
+    'extern int header_inline(void);',
+    'struct ForwardOnly;'
+  ]);
+  const altDriveHDoc = fullDoc(altDriveHUri, [
+    'extern int compare_bytes(const unsigned char *p1,',
+    '                         unsigned short len);'
+  ]);
+  const foreignStaticDoc = fullDoc(foreignStaticUri, [
+    'static int foreign_only(void) { return 1; }'
+  ]);
+  const inlineHDoc = fullDoc(inlineHUri, [
+    'static inline int header_inline(void) { return 7; }'
+  ]);
+
+  const manyDefs = Array.from({ length: 10 }, (_, idx) => {
+    const u = uri('/root/src/dup_' + idx + '.c');
+    return fullDoc(u, ['void crowded_fn(void) { return; }']);
+  });
+  const crowdedHUri = uri('/root/src/crowded.h');
+  const crowdedHDoc = fullDoc(crowdedHUri, ['extern void crowded_fn(void);']);
+
+  const docs = [callerDoc, sysCDoc, sysHDoc, altDriveHDoc, foreignStaticDoc, inlineHDoc, crowdedHDoc, ...manyDefs];
+  const docMap = new Map(docs.map(d => [d.uri.toString(), d]));
+  const vs = host({}, docs, {
+    stat: async () => ({ mtime: 10, size: 200 }),
+    readFile: async u => Buffer.from(docMap.get(u.toString()).getText(), 'utf8')
+  });
+  vs.workspace.findFiles = async () => [callerUri, sysCUri, sysHUri, foreignStaticUri, inlineHUri, crowdedHUri, ...manyDefs.map(d => d.uri)];
+
+  const indexer = createWorkspaceIndexer(vs);
+  await indexer.rebuild();
+
+  // parseSource marks forward type declaration as declaration and initialized extern as definition.
+  assert.equal(indexer.classifyLocation('ForwardOnly', sysHUri, 4), 'declaration');
+  assert.equal(indexer.classifyLocation('ForwardOnly', sysCUri, 6), 'definition');
+  assert.equal(indexer.classifyLocation('initialized_ext', sysCUri, 7), 'definition');
+
+  let lspReply = () => [];
+  vs.commands.executeCommand = async (cmd, ...args) => lspReply(cmd, ...args);
+  const model = createModel(vs, { indexer });
+
+  // Case 1: LSP definition is empty and declaration returns cross-file (even alternate-drive) header prototype.
+  lspReply = cmd => {
+    if (cmd === 'vscode.executeDefinitionProvider') return [];
+    if (cmd === 'vscode.executeDeclarationProvider') return [location(altDriveHUri, 0, 11)];
+    return [];
+  };
+  const r1 = await model.context(request(callerUri, 'compare_bytes', 'c'));
+  assert.equal(r1.source, 'hybrid');
+  assert.deepEqual(r1.items.map(i => [i.path, i.kinds]), [
+    [sysCUri.path, ['definition']],
+    [altDriveHUri.path, ['declaration']]
+  ]);
+
+  // Case 2: LSP definition degrades to returning header prototype -> supplemented definition placed first & degraded badge normalized.
+  model.invalidateCache();
+  lspReply = cmd => {
+    if (cmd === 'vscode.executeDefinitionProvider') return [location(sysHUri, 0, 11)];
+    if (cmd === 'vscode.executeDeclarationProvider') return [location(sysHUri, 0, 11)];
+    return [];
+  };
+  const r2 = await model.context(request(callerUri, 'compare_bytes', 'c'));
+  assert.equal(r2.source, 'hybrid');
+  assert.deepEqual(r2.items.map(i => [i.path, i.kinds]), [
+    [sysCUri.path, ['definition']],
+    [sysHUri.path, ['declaration']]
+  ]);
+
+  // Case 3: Same-file static forward declaration supplemented with same-file static definition.
+  model.invalidateCache();
+  lspReply = cmd => {
+    if (cmd === 'vscode.executeDefinitionProvider') return [];
+    if (cmd === 'vscode.executeDeclarationProvider') return [location(callerUri, 0, 12)];
+    return [];
+  };
+  const r3 = await model.context(request(callerUri, 'local_step', 'c'));
+  assert.equal(r3.source, 'hybrid');
+  assert.equal(r3.items[0].location.range.start.line, 6);
+  assert.deepEqual(r3.items[0].kinds, ['definition']);
+
+  // Case 4: Foreign .c static function must NOT satisfy external lookup in context OR fastContext.
+  model.invalidateCache();
+  lspReply = cmd => {
+    if (cmd === 'vscode.executeDefinitionProvider') return [];
+    if (cmd === 'vscode.executeDeclarationProvider') return [location(sysHUri, 2, 11)];
+    return [];
+  };
+  const fastForeign = await model.fastContext(request(callerUri, 'foreign_only', 'c'));
+  assert(!fastForeign.items.some(i => i.path === foreignStaticUri.path));
+  const r4 = await model.context(request(callerUri, 'foreign_only', 'c'));
+  assert.equal(r4.source, 'lsp');
+  assert.deepEqual(r4.items.map(i => i.path), [sysHUri.path]);
+
+  // Case 5: Header static inline definition IS allowed to supplement external declaration.
+  model.invalidateCache();
+  lspReply = cmd => {
+    if (cmd === 'vscode.executeDefinitionProvider') return [];
+    if (cmd === 'vscode.executeDeclarationProvider') return [location(sysHUri, 3, 11)];
+    return [];
+  };
+  const r5 = await model.context(request(callerUri, 'header_inline', 'c'));
+  assert.equal(r5.source, 'hybrid');
+  assert.equal(r5.items[0].path, inlineHUri.path);
+
+  // Case 6: Same-file local parameter/variable returned by LSP must NOT be polluted by global symbol with same name.
+  model.invalidateCache();
+  lspReply = cmd => {
+    if (cmd === 'vscode.executeDefinitionProvider') return [location(callerUri, 1, 19)];
+    if (cmd === 'vscode.executeDeclarationProvider') return [];
+    return [];
+  };
+  const r6 = await model.context(request(callerUri, 'shared_sym', 'c'));
+  assert.equal(r6.source, 'lsp');
+  assert.deepEqual(r6.items.map(i => i.path), [callerUri.path]);
+
+  // Case 7: When LSP declaration already points to a real cross-file header inline definition, do NOT falsely supplement.
+  model.invalidateCache();
+  lspReply = cmd => {
+    if (cmd === 'vscode.executeDefinitionProvider') return [];
+    if (cmd === 'vscode.executeDeclarationProvider') return [location(inlineHUri, 0, 18)];
+    return [];
+  };
+  const r7 = await model.context(request(callerUri, 'header_inline', 'c'));
+  assert.equal(r7.source, 'lsp');
+  assert.deepEqual(r7.items.map(i => i.path), [inlineHUri.path]);
+
+  // Case 8: MAX_CONTEXT truncation preserves LSP original declaration slots when index has many definitions.
+  model.invalidateCache();
+  lspReply = cmd => {
+    if (cmd === 'vscode.executeDefinitionProvider') return [];
+    if (cmd === 'vscode.executeDeclarationProvider') return [location(crowdedHUri, 0, 12)];
+    return [];
+  };
+  const r8 = await model.context(request(callerUri, 'crowded_fn', 'c'));
+  assert.equal(r8.source, 'hybrid');
+  assert.equal(r8.items.length, 8);
+  assert.equal(r8.limited, true);
+  assert(r8.items.some(i => i.path === crowdedHUri.path && i.kinds.includes('declaration')));
+
+  // Case 9: Windows drive-letter normalization unifies %3A, %3a, and literal colon forms.
+  assert.equal(
+    normalizeUriKey('file:///D%3A/proj/src/a.c'),
+    normalizeUriKey('file:///d%3a/proj/src/a.c')
+  );
+  assert.equal(
+    normalizeUriKey('file:///D%3A/proj/src/a.c'),
+    normalizeUriKey('file:///d:/proj/src/a.c')
+  );
+
+  // Case 10: Indexed preview runs through boundedPreview (respects timeout without hanging).
+  const slowUri = uri('/root/src/slow_def.c');
+  const slowWait = deferred();
+  const slowVs = host({}, [], {
+    stat: async () => slowWait.promise,
+    readFile: async () => Buffer.from('void slow_sym(void) {}', 'utf8')
+  });
+  slowVs.workspace.findFiles = async () => [slowUri];
+  const slowIndexer = createWorkspaceIndexer(slowVs);
+  slowIndexer.updateDocument(fullDoc(slowUri, ['void slow_sym(void) {}']));
+  const slowModel = createModel(slowVs, { indexer: slowIndexer, previewTimeout: 30 });
+  const slowRes = await slowModel.fastContext(request(callerUri, 'slow_sym', 'c'));
+  assert.equal(slowRes.items[0].previewState, 'timeout');
+  assert.equal(slowRes.items[0].navigable, true);
+  slowWait.resolve({ mtime: 1, size: 22 });
+  slowIndexer.dispose();
+  indexer.dispose();
 });

@@ -92,6 +92,259 @@ function safeUri(uri) {
     ['file', 'vscode-remote', 'untitled'].includes(uri.scheme);
 }
 
+function normalizeUriKey(uri) {
+  const raw = typeof uri === 'string' ? uri : uri?.toString?.() || '';
+  return raw.replace(/^file:\/\/\/([A-Za-z])(?:%3A|:)/i, (_, drive) =>
+    'file:///' + drive.toLowerCase() + ':');
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripLineCommentsAndStrings(text, initialInBlock = false) {
+  const len = text.length;
+  const out = [];
+  let i = 0;
+  let inBlock = Boolean(initialInBlock);
+  while (i < len) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inBlock) {
+      if (ch === '*' && next === '/') {
+        inBlock = false;
+        out.push(' ');
+        i += 2;
+      } else {
+        if (ch === '\n' || ch === '\r') out.push(ch);
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlock = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === '\'') {
+      const quote = ch;
+      out.push(' ');
+      i += 1;
+      while (i < len) {
+        if (text[i] === '\\' && i + 1 < len) { i += 2; continue; }
+        if (text[i] === quote) { i += 1; break; }
+        if (text[i] === '\n' || text[i] === '\r') { out.push(text[i]); i += 1; break; }
+        i += 1;
+      }
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
+}
+
+const NON_DECL_PREFIX_WORDS = new Set([
+  'return', 'else', 'do', 'throw', 'delete', 'case', 'goto', 'new', 'sizeof',
+  'co_return', 'co_yield', 'if', 'for', 'while', 'switch', 'catch'
+]);
+
+function isValidDeclarationPrefix(prefix) {
+  if (!prefix) return false;
+  let paren = 0;
+  let angle = 0;
+  let lastOpenParenIdx = -1;
+  const topLevelChunks = [];
+  let topStart = 0;
+  for (let i = 0; i < prefix.length; i += 1) {
+    const c = prefix[i];
+    if (c === '(') {
+      if (paren === 0 && angle === 0) {
+        topLevelChunks.push(prefix.slice(topStart, i));
+        lastOpenParenIdx = i;
+      }
+      paren += 1;
+    } else if (c === ')') {
+      if (paren === 0) return false;
+      paren -= 1;
+      if (paren === 0 && angle === 0) topStart = i + 1;
+    } else if (paren === 0 && c === '<') {
+      if (angle === 0) topLevelChunks.push(prefix.slice(topStart, i));
+      angle += 1;
+    } else if (paren === 0 && c === '>') {
+      if (angle > 0) {
+        angle -= 1;
+        if (angle === 0) topStart = i + 1;
+      } else if (prefix[i - 1] === '-') {
+        return false; // top-level '->'
+      }
+    }
+  }
+  if (paren !== 0 || angle !== 0) return false;
+  topLevelChunks.push(prefix.slice(topStart));
+  const topLevel = topLevelChunks.join(' ');
+  if (/[.?!=+\/%|^,]/.test(topLevel) || /->/.test(topLevel)) return false;
+  const topWords = topLevel.match(/[A-Za-z_][A-Za-z_0-9]*/g) || [];
+  if (topWords.some(w => NON_DECL_PREFIX_WORDS.has(w))) return false;
+  if (/[A-Za-z_0-9*>&\]]$/.test(prefix)) return true;
+  // Allow macro/attribute return types ending with balanced `(...)` (e.g. AUTOSAR `FUNC(Std_ReturnType, RTE_CODE)`),
+  // while rejecting bare casts like `(int)foo()` and control headers like `if (x)`.
+  if (prefix.endsWith(')') && lastOpenParenIdx > 0) {
+    const beforeParen = prefix.slice(0, lastOpenParenIdx).trimEnd();
+    const macroId = /([A-Za-z_][A-Za-z_0-9]*)$/.exec(beforeParen);
+    return Boolean(macroId && !NON_DECL_PREFIX_WORDS.has(macroId[1]));
+  }
+  return false;
+}
+
+function hasTopLevelEquals(text) {
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === '(') paren += 1;
+    else if (c === ')' && paren > 0) paren -= 1;
+    else if (c === '[') bracket += 1;
+    else if (c === ']' && bracket > 0) bracket -= 1;
+    else if (c === '<') angle += 1;
+    else if (c === '>' && angle > 0) angle -= 1;
+    else if (c === '=' && paren === 0 && bracket === 0 && angle === 0) return true;
+  }
+  return false;
+}
+
+function isValidPrototypeSuffix(suffix, allowTrailingReturn) {
+  let k = 0;
+  const len = suffix.length;
+  const skipWs = () => { while (k < len && /\s/.test(suffix[k])) k += 1; };
+  const skipBalanced = (openCh, closeCh) => {
+    if (suffix[k] !== openCh) return false;
+    let depth = 0;
+    while (k < len) {
+      if (suffix[k] === openCh) depth += 1;
+      else if (suffix[k] === closeCh) {
+        depth -= 1;
+        if (depth === 0) { k += 1; return true; }
+      }
+      k += 1;
+    }
+    return false;
+  };
+  while (k < len) {
+    skipWs();
+    if (k >= len) return true;
+    const c = suffix[k];
+    if (c === '&') {
+      k += suffix[k + 1] === '&' ? 2 : 1;
+      continue;
+    }
+    if (c === '[') {
+      if (suffix[k + 1] === '[' && skipBalanced('[', ']')) continue;
+      return false;
+    }
+    if (c === '-' && suffix[k + 1] === '>') {
+      if (!allowTrailingReturn) return false;
+      k += 2;
+      const tail = suffix.slice(k).trim();
+      // Trailing return type should not look like a chained member call (e.g. ->bar()).
+      if (!tail || /\([^)]*\)\s*$/.test(tail)) return false;
+      return true;
+    }
+    const kw = /^(const|volatile|override|final|noexcept|__attribute__|__declspec)\b/.exec(suffix.slice(k));
+    if (kw) {
+      k += kw[1].length;
+      skipWs();
+      if ((kw[1] === 'noexcept' || kw[1] === '__attribute__' || kw[1] === '__declspec') && suffix[k] === '(') {
+        if (!skipBalanced('(', ')')) return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isDeclarationPreview(item, symbol) {
+  if (!item || item.previewState !== 'ok' || !Array.isArray(item.lines) || !symbol) return false;
+  const startIdx = item.lines.findIndex(l => l.selected);
+  if (startIdx < 0) return false;
+  // Strip comments/strings across the entire preview window first so multi-line /* ... */ comments
+  // immediately preceding a declaration never bleed into upward line walking.
+  const fullClean = stripLineCommentsAndStrings(
+    item.lines.map(l => l.text || '').join('\n'),
+    Boolean(item.startsInBlockComment)
+  );
+  const cleanLines = fullClean.split('\n');
+  let fromIdx = startIdx;
+  for (let i = startIdx - 1; i >= 0; i -= 1) {
+    const cleanPrev = (cleanLines[i] || '').trim();
+    if (!cleanPrev || cleanPrev.startsWith('#') || /[;{}]/.test(cleanPrev) ||
+        /^(?:public|private|protected)\s*:$/.test(cleanPrev)) {
+      break;
+    }
+    fromIdx = i;
+  }
+  const clean = cleanLines.slice(fromIdx).join('\n');
+  let parenDepth = 0;
+  let stmtEnd = -1;
+  let terminator = '';
+  for (let i = 0; i < clean.length; i += 1) {
+    const c = clean[i];
+    if (c === '(') parenDepth += 1;
+    else if (c === ')' && parenDepth > 0) parenDepth -= 1;
+    else if (parenDepth === 0 && (c === ';' || c === '{')) {
+      stmtEnd = i;
+      terminator = c;
+      break;
+    }
+  }
+  if (terminator !== ';' || stmtEnd <= 0) return false;
+  const declText = clean.slice(0, stmtEnd).trim();
+  if (!declText || declText.startsWith('#') || /\btypedef\b/.test(declText)) return false;
+
+  const symIdRe = new RegExp('(?:^|[^A-Za-z_0-9])' + escapeRegExp(symbol) + '(?:$|[^A-Za-z_0-9])');
+  if (!symIdRe.test(declText)) return false;
+
+  // 1. Check function prototype: <return-type> symbol(<params>) [qualifiers] [= 0|default|delete];
+  const fnNoTrailingEq = declText.replace(/=\s*(?:0|default|delete)\s*$/, '').trim();
+  const symCallRe = new RegExp('(?:^|[^A-Za-z_0-9])' + escapeRegExp(symbol) + '\\s*\\(');
+  const m = symCallRe.exec(fnNoTrailingEq);
+  if (m && !hasTopLevelEquals(fnNoTrailingEq)) {
+    const nameOffset = m.index + m[0].indexOf(symbol);
+    const prefix = fnNoTrailingEq.slice(0, nameOffset).trim();
+    const openIdx = fnNoTrailingEq.indexOf('(', nameOffset + symbol.length);
+    if (openIdx >= 0 && isValidDeclarationPrefix(prefix)) {
+      let depth = 0;
+      let closeIdx = -1;
+      for (let i = openIdx; i < fnNoTrailingEq.length; i += 1) {
+        if (fnNoTrailingEq[i] === '(') depth += 1;
+        else if (fnNoTrailingEq[i] === ')') {
+          depth -= 1;
+          if (depth === 0) { closeIdx = i; break; }
+        }
+      }
+      if (closeIdx >= 0) {
+        const suffix = fnNoTrailingEq.slice(closeIdx + 1).trim();
+        const allowTrailingReturn = /\bauto\b/.test(prefix);
+        if (isValidPrototypeSuffix(suffix, allowTrailingReturn)) return true;
+      }
+    }
+  }
+
+  // 2. Extern variable declaration (without initializer; `extern int g = 0;` is a definition).
+  if (/\bextern\b/.test(declText) && !hasTopLevelEquals(declText)) return true;
+
+  // 3. Pure forward type declaration (`struct Foo;`, `class Bar;`, `enum Baz;`).
+  if (/^(?:struct|union|class|enum(?:\s+(?:class|struct))?)\s+[A-Za-z_][A-Za-z_0-9]*$/.test(declText)) return true;
+
+  return false;
+}
+
 function readableFrom(uri, origin) {
   if (!safeUri(uri)) return false;
   if (uri.scheme === 'file') return !uri.authority && !/^[\\/]{2}/.test(uri.fsPath || uri.path || '');
@@ -241,7 +494,8 @@ function createModel(vscode, options = {}) {
   async function preview(location, request, current, windowSpec) {
     try {
       const { uri, range, whole } = location;
-      if (!current() || !readableFrom(uri, request.uri)) return { previewState: 'blocked' };
+      if (!current()) return { previewState: 'unavailable' };
+      if (!readableFrom(uri, request.uri)) return { previewState: 'blocked' };
       const symbol = request.symbol;
       let document = vscode.workspace.textDocuments.find(item => item.uri.toString() === uri.toString());
       if (!document) {
@@ -300,12 +554,19 @@ function createModel(vscode, options = {}) {
     return result?.values[0] || { previewState: result?.state || 'unavailable' };
   }
 
+  async function loadPreview(location, request, current) {
+    if (!location || !request || !readableFrom(location.uri, request.uri)) return { previewState: 'blocked' };
+    if (!current()) return { previewState: 'unavailable' };
+    const result = await boundedPreview('preview', location, request, current);
+    return result?.values[0] || { previewState: result?.state || 'unavailable' };
+  }
+
   async function fastContext(request, current = () => true) {
     const cached = contextCache.get(cacheKey(request));
     if (cached) return { ...cached, cached: true };
     const idx = getIndexer();
     if (!idx || !current()) return null;
-    return idx.lookupContext(request, (loc, req, cur) => preview(loc, req, cur), current);
+    return idx.lookupContext(request, loadPreview, current, { excludeForeignStatic: true });
   }
 
   async function context(request, current = () => true) {
@@ -340,10 +601,61 @@ function createModel(vscode, options = {}) {
     const providers = Object.fromEntries(parts.map(([kind, part]) => [kind, part.state]));
     let finalResult = { items, limited, providers, source: 'lsp' };
     const idx = getIndexer();
-    if (idx && current() && items.length === 0) {
-      const idxResult = await idx.lookupContext(request, (loc, req, cur) => preview(loc, req, cur), current);
-      if (idxResult && idxResult.items.length > 0) {
-        finalResult = { ...idxResult, providers, source: 'index' };
+    if (idx && current()) {
+      if (items.length === 0) {
+        const idxResult = await idx.lookupContext(request, loadPreview, current, { excludeForeignStatic: true });
+        if (current() && idxResult && idxResult.items.length > 0) {
+          finalResult = { ...idxResult, providers, source: 'index' };
+        }
+      } else {
+        const originKey = normalizeUriKey(uri);
+        const defItems = items.filter(row => row.kinds.includes('definition'));
+        const isConfirmedDecl = row => {
+          const classified = idx.classifyLocation?.(request.symbol, row.location.uri, row.location.range.start.line);
+          if (classified === 'definition') return false;
+          if (classified === 'declaration') return true;
+          return isDeclarationPreview(row, request.symbol);
+        };
+        const isDeclOnlyTrigger = row => {
+          const classified = idx.classifyLocation?.(request.symbol, row.location.uri, row.location.range.start.line);
+          if (classified === 'definition') return false;
+          if (classified === 'declaration') return true;
+          if (isDeclarationPreview(row, request.symbol)) return true;
+          return normalizeUriKey(row.location.uri) !== originKey && row.previewState !== 'ok';
+        };
+        const degradedDefs = defItems.length > 0 && defItems.every(isConfirmedDecl);
+        const needsDefinitions = defItems.length === 0 ? items.some(isDeclOnlyTrigger) : degradedDefs;
+        if (needsDefinitions) {
+          const idxResult = await idx.lookupContext(
+            request,
+            loadPreview,
+            current,
+            { onlyDefinitions: true, excludeForeignStatic: true }
+          );
+          if (current() && idxResult && idxResult.items.length > 0) {
+            const existingKeys = new Set(items.map(row =>
+              normalizeUriKey(row.location.uri) + ':' + row.location.range.start.line));
+            const addedDefs = idxResult.items.filter(row =>
+              !existingKeys.has(normalizeUriKey(row.location.uri) + ':' + row.location.range.start.line));
+            if (addedDefs.length > 0) {
+              const normalizedItems = degradedDefs
+                ? items.map(row => (row.kinds.includes('definition') ? { ...row, kinds: ['declaration'] } : row))
+                : items;
+              const reservedLsp = Math.min(normalizedItems.length, 2);
+              const maxAddedDefs = Math.max(1, MAX_CONTEXT - reservedLsp);
+              const keptDefs = addedDefs.slice(0, maxAddedDefs);
+              const keptLsp = normalizedItems.slice(0, Math.max(0, MAX_CONTEXT - keptDefs.length));
+              const combined = [...keptDefs, ...keptLsp];
+              finalResult = {
+                items: combined,
+                limited: Boolean(limited || idxResult.limited ||
+                  keptDefs.length < addedDefs.length || keptLsp.length < normalizedItems.length),
+                providers,
+                source: 'hybrid'
+              };
+            }
+          }
+        }
       }
     }
     const transient = Object.values(providers).some(s => s === 'busy' || s === 'timeout') ||
@@ -693,6 +1005,7 @@ function createModel(vscode, options = {}) {
 }
 
 module.exports = {
-  createModel, createQueryRunner, locationOf, looksLikePosition, safeUri,
-  readableFrom, isSelectedSymbol, computeBlockCommentState, GROUP_KEYS, EXPAND_STEP, MAX_EXPANDED_PREVIEW_LINES
+  createModel, createQueryRunner, locationOf, looksLikePosition, safeUri, normalizeUriKey,
+  readableFrom, isSelectedSymbol, isDeclarationPreview, computeBlockCommentState,
+  GROUP_KEYS, EXPAND_STEP, MAX_EXPANDED_PREVIEW_LINES
 };

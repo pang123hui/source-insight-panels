@@ -1,6 +1,7 @@
 'use strict';
 
-const { readableFrom } = require('./model');
+const { readableFrom, normalizeUriKey } = require('./model');
+const HEADER_EXT_RE = /\.(h|hpp|hh|hxx|inc|cuh)$/i;
 
 const MAX_INDEX_FILES = 6000;
 const MAX_INDEX_FILE_BYTES = 1024 * 1024;
@@ -231,7 +232,7 @@ function parseSource(text, filePath = '') {
         const pos = lineColAt(lineStarts, idx);
         addDef({
           name: vm[1],
-          kind: isExtern ? 'declaration' : 'definition',
+          kind: (isExtern && eqIdx < 0) ? 'declaration' : 'definition',
           line: pos.line,
           col: pos.col,
           endLine: pos.line,
@@ -512,8 +513,15 @@ function parseSource(text, filePath = '') {
               addDef({ name: tm[1], kind: 'definition', line: pos.line, col: pos.col, endLine: pos.line, isFunction: false, isStatic: false });
             }
           } else if (!handledVarSemis.has(i) && (!/[()]/.test(trimmed) || /=/.test(trimmed))) {
-            // Top-level variable definition(s) or extern declaration(s).
-            scanTopLevelVarDefs(trimmed, stmtStart + stmt.indexOf(trimmed), initFlags || undefined);
+            const fwdType = /^(?:struct|union|class|enum(?:\s+(?:class|struct))?)\s+([A-Za-z_][A-Za-z_0-9]*)$/.exec(trimmed);
+            if (fwdType && !SKIP_WORDS.has(fwdType[1])) {
+              const idx = stmtStart + stmt.lastIndexOf(fwdType[1]);
+              const pos = lineColAt(lineStarts, idx);
+              addDef({ name: fwdType[1], kind: 'declaration', line: pos.line, col: pos.col, endLine: pos.line, isFunction: false, isStatic: false });
+            } else {
+              // Top-level variable definition(s) or extern declaration(s).
+              scanTopLevelVarDefs(trimmed, stmtStart + stmt.indexOf(trimmed), initFlags || undefined);
+            }
           }
         }
         handledVarSemis.delete(i);
@@ -933,21 +941,46 @@ function createWorkspaceIndexer(vscode, options = {}) {
     }
   }
 
-  function pickDefinitionsForRequest(request) {
+  function pickDefinitionsForRequest(request, options = {}) {
     const entries = defsByName.get(request.symbol) || [];
     if (!entries.length) return [];
-    const originStr = request.uri.toString();
-    const sameFileStatic = entries.filter(d => d.uriStr === originStr && d.isStatic);
-    const pool = sameFileStatic.length ? sameFileStatic : entries;
-    // Order: definitions in same file -> other definitions -> declarations in same file -> other declarations.
+    const originKey = normalizeUriKey(request.uri);
+    const sameFileStatic = entries.filter(d => normalizeUriKey(d.uriStr) === originKey && d.isStatic);
+    let pool = sameFileStatic.length ? sameFileStatic : entries;
+    if (options.onlyDefinitions) {
+      pool = pool.filter(d => d.kind === 'definition');
+    }
+    if (options.excludeForeignStatic && !sameFileStatic.length) {
+      pool = pool.filter(d => !d.isStatic || normalizeUriKey(d.uriStr) === originKey || HEADER_EXT_RE.test(d.uri?.path || d.path || d.uriStr));
+    }
+    if (!pool.length) return [];
+    // Order: same-file definitions -> non-static definitions -> other definitions -> same-file declarations -> other declarations.
     return [...pool].sort((a, b) => {
-      const score = x => (x.kind === 'definition' ? 0 : 2) + (x.uriStr === originStr ? 0 : 1);
+      const score = x => {
+        const same = normalizeUriKey(x.uriStr) === originKey;
+        if (x.kind === 'definition') return same ? 0 : (x.isStatic ? 2 : 1);
+        return same ? 3 : 4;
+      };
       return score(a) - score(b) || a.line - b.line;
     });
   }
 
-  async function lookupContext(request, previewFn, current = () => true) {
-    const raw = pickDefinitionsForRequest(request);
+  function classifyLocation(symbol, uri, line) {
+    const entries = defsByName.get(symbol);
+    if (!entries || !entries.length) return null;
+    const targetKey = normalizeUriKey(uri);
+    let foundDecl = false;
+    for (const d of entries) {
+      if (d.line === line && normalizeUriKey(d.uriStr) === targetKey) {
+        if (d.kind === 'definition') return 'definition';
+        if (d.kind === 'declaration') foundDecl = true;
+      }
+    }
+    return foundDecl ? 'declaration' : null;
+  }
+
+  async function lookupContext(request, previewFn, current = () => true, options = {}) {
+    const raw = pickDefinitionsForRequest(request, options);
     if (!raw.length) return null;
     const merged = new Map();
     let limited = false;
@@ -970,9 +1003,11 @@ function createWorkspaceIndexer(vscode, options = {}) {
     for (const row of merged.values()) {
       if (!current()) break;
       const previewResult = await previewFn(row.location, request, current);
+      if (!current()) break;
+      const navigable = readableFrom(row.location.uri, request.uri) && previewResult?.previewState !== 'blocked';
       items.push({
         ...row,
-        navigable: previewResult?.previewState !== 'blocked',
+        navigable,
         path: safeRelPath(row.location.uri),
         ...previewResult
       });
@@ -1156,6 +1191,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
     updateUri,
     removeUri,
     lookupContext,
+    classifyLocation,
     lookupRelations,
     getStatus() { return status; },
     getVersion() { return version; },
