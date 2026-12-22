@@ -245,10 +245,15 @@ const STD_TYPES = new Set([
 const DEFAULT_FONT_SIZE = 14;
 const MIN_FONT_SIZE = 10;
 const MAX_FONT_SIZE = 26;
+const GROUP_FILTER_KEYS = new Set(['all', 'incoming', 'outgoing', 'references', 'types']);
 
 function clampFontSize(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_FONT_SIZE;
   return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, Math.round(value)));
+}
+
+function normalizeGroupFilter(value) {
+  return typeof value === 'string' && GROUP_FILTER_KEYS.has(value) ? value : 'all';
 }
 
 const savedState = host.getState() || {};
@@ -259,7 +264,7 @@ let snapshot = { revision: -1 };
 let contextCache;
 let relationCache;
 let filterText = '';
-let activeGroupFilter = 'all';
+let preferredGroupFilter = normalizeGroupFilter(savedState.groupFilter);
 let selectedJumpId = '';
 
 function metrics() {
@@ -298,6 +303,16 @@ function applyFontSize(next, notifyHost = false, redraw = true) {
 function saveState(patch) {
   const next = { ...(host.getState() || {}), ...patch };
   host.setState(next);
+}
+
+function applyGroupFilter(next, notifyHost = false, redraw = true) {
+  const normalized = normalizeGroupFilter(next);
+  const changed = normalized !== preferredGroupFilter;
+  preferredGroupFilter = normalized;
+  saveState({ groupFilter: preferredGroupFilter });
+  if (notifyHost) host.postMessage({ type: 'setGroupFilter', groupFilter: preferredGroupFilter });
+  if (redraw && snapshot.relations?.groups) drawRelation();
+  return changed;
 }
 
 function applySplit(ratio) {
@@ -839,9 +854,9 @@ function drawGraph(result) {
     { key: 'types', label: T.filterTypes, count: cardsByGroup.supertypes.length + cardsByGroup.subtypes.length }
   ];
   const nonEmptyCategories = categoryCounts.filter(c => c.count > 0);
-  if (activeGroupFilter !== 'all' && !nonEmptyCategories.some(c => c.key === activeGroupFilter)) {
-    activeGroupFilter = 'all';
-  }
+  const hasPreferredCategory = preferredGroupFilter === 'all' ||
+    nonEmptyCategories.some(c => c.key === preferredGroupFilter);
+  const effectiveGroupFilter = hasPreferredCategory ? preferredGroupFilter : 'all';
   if (nonEmptyCategories.length >= 2) {
     const bar = node('div', null, 'group-filters');
     const totalCount = nonEmptyCategories.reduce((sum, c) => sum + c.count, 0);
@@ -849,23 +864,22 @@ function drawGraph(result) {
     for (const chip of chipItems) {
       const btn = node('button', chip.label + ' ' + chip.count, 'group-chip');
       btn.type = 'button';
-      btn.setAttribute('aria-pressed', String(activeGroupFilter === chip.key));
+      btn.setAttribute('aria-pressed', String(effectiveGroupFilter === chip.key));
       btn.addEventListener('click', () => {
-        activeGroupFilter = chip.key;
-        drawRelation();
+        applyGroupFilter(chip.key, true, true);
       });
       bar.append(btn);
     }
     head.append(bar);
   }
 
-  const effectiveKeys = activeGroupFilter === 'incoming'
+  const effectiveKeys = effectiveGroupFilter === 'incoming'
     ? ['incoming']
-    : activeGroupFilter === 'outgoing'
+    : effectiveGroupFilter === 'outgoing'
       ? ['outgoing']
-      : activeGroupFilter === 'references'
+      : effectiveGroupFilter === 'references'
         ? ['references']
-        : activeGroupFilter === 'types'
+        : effectiveGroupFilter === 'types'
           ? ['supertypes', 'subtypes']
           : ['incoming', 'outgoing', 'references', 'supertypes', 'subtypes'];
   const allCards = effectiveKeys.flatMap(k => cardsByGroup[k]);
@@ -1203,6 +1217,13 @@ window.addEventListener('message', event => {
     if (typeof incoming.fontSize === 'number') applyFontSize(incoming.fontSize, false);
     return;
   }
+  if (incoming.type === 'groupFilter') {
+    if (typeof incoming.groupFilter === 'string' && GROUP_FILTER_KEYS.has(incoming.groupFilter)) {
+      const changed = applyGroupFilter(incoming.groupFilter, false, false);
+      if (changed && snapshot.relations?.groups) drawRelation();
+    }
+    return;
+  }
   if (incoming.type === 'indexStatus') {
     updateIndexStatus(incoming);
     return;
@@ -1215,7 +1236,6 @@ window.addEventListener('message', event => {
     : (newRevision && incoming.symbol !== snapshot.symbol);
   if (newSymbol) {
     filterText = '';
-    activeGroupFilter = 'all';
     selectedJumpId = '';
     if (filterInput) filterInput.value = '';
   }
@@ -1260,4 +1280,4 @@ if (typeof ResizeObserver === 'function' && relation) {
 
 applyFontSize(fontSize, false);
 updateToolbar();
-host.postMessage({ type: 'ready', depth });
+host.postMessage({ type: 'ready', depth, groupFilter: preferredGroupFilter });

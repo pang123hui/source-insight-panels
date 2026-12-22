@@ -9,10 +9,18 @@ const MAX_HISTORY = 30;
 const DEFAULT_FONT_SIZE = 14;
 const MIN_FONT_SIZE = 10;
 const MAX_FONT_SIZE = 26;
+const GROUP_FILTER_STATE_KEY = 'sourceInsightPanels.relationGroupFilter';
+const GROUP_FILTERS = new Set(['all', 'incoming', 'outgoing', 'references', 'types']);
+
+let pendingShutdown = Promise.resolve();
 
 function clampFontSize(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_FONT_SIZE;
   return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, Math.round(value)));
+}
+
+function normalizeGroupFilter(value) {
+  return typeof value === 'string' && GROUP_FILTERS.has(value) ? value : 'all';
 }
 
 const FILE_EXT_RE = /\.(c|h|cpp|hpp|cc|hh|cxx|hxx|inc|cu|cuh)$/i;
@@ -215,13 +223,14 @@ function sameSymbolPosition(a, b) {
     a.position.line === b.position.line && a.position.character === b.position.character;
 }
 
-function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexerController) {
+function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexerController, uiState) {
   return {
     resolveWebviewView(view) {
       onResolved?.();
       let ready = false;
       let pinned = false;
       let relationDepth = 1;
+      let relationGroupFilter = normalizeGroupFilter(uiState?.get?.(GROUP_FILTER_STATE_KEY, 'all'));
       let currentFontSize = clampFontSize(vscode.workspace?.getConfiguration?.('sourceInsightPanels')?.get('fontSize', DEFAULT_FONT_SIZE));
       let relationJumpGuard = null;
       let activeRequest;
@@ -267,6 +276,14 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
         void Promise.resolve(webview.postMessage({
           type: 'fontSize',
           fontSize: currentFontSize
+        })).catch(() => {});
+      }
+
+      function sendGroupFilter() {
+        if (!ready || !view.visible) return;
+        void Promise.resolve(webview.postMessage({
+          type: 'groupFilter',
+          groupFilter: relationGroupFilter
         })).catch(() => {});
       }
 
@@ -519,9 +536,23 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
         if (message.type === 'ready') {
           ready = true;
           if (message.depth === 1 || message.depth === 2) relationDepth = message.depth;
+          if (uiState && typeof uiState.get === 'function') {
+            relationGroupFilter = normalizeGroupFilter(uiState.get(GROUP_FILTER_STATE_KEY, relationGroupFilter));
+          } else if (typeof message.groupFilter === 'string' && GROUP_FILTERS.has(message.groupFilter)) {
+            relationGroupFilter = message.groupFilter;
+          }
           sendFontSize();
+          sendGroupFilter();
           sendIndexStatus();
           update(true);
+          return;
+        }
+        if (message.type === 'setGroupFilter') {
+          if (typeof message.groupFilter !== 'string' || !GROUP_FILTERS.has(message.groupFilter)) return;
+          relationGroupFilter = message.groupFilter;
+          if (uiState && typeof uiState.update === 'function') {
+            void Promise.resolve(uiState.update(GROUP_FILTER_STATE_KEY, relationGroupFilter)).catch(() => {});
+          }
           return;
         }
         if (message.type === 'setFontSize') {
@@ -617,6 +648,13 @@ function createProvider(vscode, extensionUri, suppliedModel, onResolved, indexer
       }
       disposables.push(view.onDidChangeVisibility(() => {
         if (!view.visible) { refresh.stop(); targets.clear(); previewWindows.clear(); return; }
+        if (uiState && typeof uiState.get === 'function') {
+          const latest = normalizeGroupFilter(uiState.get(GROUP_FILTER_STATE_KEY, relationGroupFilter));
+          if (latest !== relationGroupFilter) {
+            relationGroupFilter = latest;
+            sendGroupFilter();
+          }
+        }
         update(true);
       }));
       disposables.push(view.onDidDispose(() => {
@@ -685,7 +723,8 @@ function activate(context, testVscode) {
 
   function stopIndexer() {
     if (!indexer) return;
-    indexer.dispose();
+    const flushPromise = Promise.resolve(indexer.dispose()).catch(() => {});
+    pendingShutdown = pendingShutdown.then(() => flushPromise, () => flushPromise);
     indexer = undefined;
     indexerController.indexer = undefined;
     for (const fn of statusListeners) fn({ state: 'off', indexed: 0, total: 0 });
@@ -699,7 +738,7 @@ function activate(context, testVscode) {
   context.subscriptions.push(
     { dispose: () => stopIndexer() },
     vscode.window.registerWebviewViewProvider(VIEW,
-      createProvider(vscode, context.extensionUri, undefined, () => autoOpener.markOpened(), indexerController)),
+      createProvider(vscode, context.extensionUri, undefined, () => autoOpener.markOpened(), indexerController, context.globalState)),
     vscode.commands.registerCommand('sourceInsightPanels.open',
       () => vscode.commands.executeCommand(VIEW + '.focus')),
     vscode.commands.registerCommand('sourceInsightPanels.rebuildIndex',
@@ -758,4 +797,8 @@ function activate(context, testVscode) {
   void autoOpener.maybeOpen(vscode.window.activeTextEditor);
 }
 
-module.exports = { activate, caretRequest, clampFontSize, createAutoOpener, createProvider, detectLocale, toVsCodeRange, KEYWORDS };
+function deactivate() {
+  return pendingShutdown;
+}
+
+module.exports = { activate, deactivate, caretRequest, clampFontSize, createAutoOpener, createProvider, detectLocale, normalizeGroupFilter, toVsCodeRange, KEYWORDS };

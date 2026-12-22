@@ -1,11 +1,16 @@
 'use strict';
 
-const { readableFrom, normalizeUriKey } = require('./model');
+const zlib = require('node:zlib');
+const { promisify } = require('node:util');
+const { readableFrom, normalizeUriKey, safeUri } = require('./model');
 const HEADER_EXT_RE = /\.(h|hpp|hh|hxx|inc|cuh)$/i;
+
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
 
 const MAX_INDEX_FILES = 6000;
 const MAX_INDEX_FILE_BYTES = 1024 * 1024;
-const MAX_CACHE_BYTES = 15 * 1024 * 1024;
+const MAX_CACHE_BYTES = 50 * 1024 * 1024;
 const BATCH_SIZE = 16;
 const MAX_CONTEXT = 8;
 const MAX_GROUP = 60;
@@ -14,8 +19,10 @@ const MAX_DEPTH2_PARENTS = 8;
 const MAX_DEPTH2_CHILDREN = 4;
 const INCLUDE_GLOB = '**/*.{c,h,cpp,hpp,cc,hh,cxx,hxx,inc,cu,cuh}';
 const EXCLUDE_GLOB = '**/{.git,.svn,.hg,node_modules,dist,out,build,obj,hex,lst,err,Debug,Release}/**';
-const CACHE_FILE = 'symbol-index-v2.json';
-const CACHE_SCHEMA_VERSION = 2;
+const CACHE_FILE = 'symbol-index-v3.json.gz';
+const LEGACY_CACHE_FILE = 'symbol-index-v2.json';
+const CACHE_SCHEMA_VERSION = 3;
+const LEGACY_CACHE_SCHEMA_VERSION = 2;
 
 const SKIP_WORDS = new Set([
   'alignas', 'alignof', 'and', 'and_eq', 'asm', 'auto', 'bitand', 'bitor', 'bool', 'break',
@@ -632,6 +639,99 @@ function parseSource(text, filePath = '') {
   return { filePath, defs, scopes, refs, calls, lineSnippets };
 }
 
+function packParsed(parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  return {
+    f: typeof parsed.filePath === 'string' ? parsed.filePath : '',
+    d: Array.isArray(parsed.defs)
+      ? parsed.defs.map(x => [x.name, x.kind === 'declaration' ? 1 : 0, x.line, x.col, x.endLine, x.isFunction ? 1 : 0, x.isStatic ? 1 : 0])
+      : [],
+    s: Array.isArray(parsed.scopes)
+      ? parsed.scopes.map(x => [x.name, x.line, x.col, x.endLine, x.openBraceLine ?? x.line, x.openBraceCol ?? x.col, x.isStatic ? 1 : 0])
+      : [],
+    r: Array.isArray(parsed.refs)
+      ? parsed.refs.map(x => [x.name, x.line, x.col, x.scopeIdx, x.isCall ? 1 : 0])
+      : [],
+    c: Array.isArray(parsed.calls)
+      ? parsed.calls.map(x => [x.callerIdx, x.callee, x.line, x.col])
+      : [],
+    l: parsed.lineSnippets && typeof parsed.lineSnippets === 'object' ? parsed.lineSnippets : {}
+  };
+}
+
+function unpackParsed(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (Array.isArray(raw.defs)) {
+    return {
+      filePath: typeof raw.filePath === 'string' ? raw.filePath : '',
+      defs: raw.defs,
+      scopes: Array.isArray(raw.scopes) ? raw.scopes : [],
+      refs: Array.isArray(raw.refs) ? raw.refs : [],
+      calls: Array.isArray(raw.calls) ? raw.calls : [],
+      lineSnippets: raw.lineSnippets && typeof raw.lineSnippets === 'object' ? raw.lineSnippets : Object.create(null)
+    };
+  }
+  if (!Array.isArray(raw.d)) return null;
+  return {
+    filePath: typeof raw.f === 'string' ? raw.f : '',
+    defs: raw.d.map(x => ({
+      name: x[0],
+      kind: x[1] ? 'declaration' : 'definition',
+      line: x[2],
+      col: x[3],
+      endLine: x[4],
+      isFunction: Boolean(x[5]),
+      isStatic: Boolean(x[6])
+    })),
+    scopes: Array.isArray(raw.s) ? raw.s.map(x => ({
+      name: x[0],
+      line: x[1],
+      col: x[2],
+      endLine: x[3],
+      openBraceLine: x[4],
+      openBraceCol: x[5],
+      isStatic: Boolean(x[6])
+    })) : [],
+    refs: Array.isArray(raw.r) ? raw.r.map(x => ({
+      name: x[0],
+      line: x[1],
+      col: x[2],
+      scopeIdx: x[3],
+      isCall: Boolean(x[4])
+    })) : [],
+    calls: Array.isArray(raw.c) ? raw.c.map(x => ({
+      callerIdx: x[0],
+      callee: x[1],
+      line: x[2],
+      col: x[3]
+    })) : [],
+    lineSnippets: raw.l && typeof raw.l === 'object' ? raw.l : Object.create(null)
+  };
+}
+
+function restoreCachedUri(vscode, uriStr, meta) {
+  if (typeof uriStr !== 'string' || !uriStr) return null;
+  if (typeof vscode.Uri?.parse === 'function') {
+    try {
+      const parsed = vscode.Uri.parse(uriStr, false);
+      if (safeUri(parsed)) return parsed;
+    } catch {
+      // Fallback below for custom or mocked URI formats.
+    }
+  }
+  const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/.exec(uriStr);
+  const scheme = typeof meta?.sc === 'string' ? meta.sc : (m ? m[1] : '');
+  const path = typeof meta?.p === 'string' ? meta.p : (m ? m[2] : '');
+  const authority = typeof meta?.au === 'string' ? meta.au : '';
+  const fallback = {
+    scheme,
+    path,
+    ...(authority ? { authority } : {}),
+    toString: () => uriStr
+  };
+  return safeUri(fallback) ? fallback : null;
+}
+
 function createWorkspaceIndexer(vscode, options = {}) {
   const storageUri = options.storageUri;
   const onStatus = typeof options.onStatus === 'function' ? options.onStatus : () => {};
@@ -651,6 +751,9 @@ function createWorkspaceIndexer(vscode, options = {}) {
   let pendingRebuild = false;
   let saveTimer;
   let savePending = false;
+  let persistChain = Promise.resolve();
+  let migratedFromLegacy = false;
+  let mutatedDuringRun = null;
 
   function emitStatus(next) {
     status = next;
@@ -766,6 +869,14 @@ function createWorkspaceIndexer(vscode, options = {}) {
     version += 1;
   }
 
+  function enqueuePersist(allowDisposed = false) {
+    if (!storageUri || (disposed && !allowDisposed) || typeof vscode.workspace.fs?.writeFile !== 'function') {
+      return persistChain;
+    }
+    persistChain = persistChain.then(() => persistCache(allowDisposed)).catch(() => {});
+    return persistChain;
+  }
+
   function scheduleSave() {
     if (!storageUri || disposed || typeof vscode.workspace.fs?.writeFile !== 'function') return;
     clearTimeout(saveTimer);
@@ -773,8 +884,15 @@ function createWorkspaceIndexer(vscode, options = {}) {
     saveTimer = setTimeout(() => {
       saveTimer = undefined;
       savePending = false;
-      void persistCache(false);
-    }, 3000);
+      void enqueuePersist(false);
+    }, 1500);
+  }
+
+  function flushSave(allowDisposed = false) {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    savePending = false;
+    return enqueuePersist(allowDisposed);
   }
 
   async function persistCache(allowDisposed = false) {
@@ -785,37 +903,83 @@ function createWorkspaceIndexer(vscode, options = {}) {
       }
       const serialized = {};
       for (const [uriStr, entry] of files.entries()) {
-        serialized[uriStr] = {
+        const packed = packParsed(entry.parsed);
+        if (!packed) continue;
+        const record = {
           mtime: entry.mtime,
           size: entry.size,
-          parsed: entry.parsed
+          parsed: packed
         };
+        if (typeof entry.uri?.path === 'string') record.p = entry.uri.path;
+        if (typeof entry.uri?.scheme === 'string' && entry.uri.scheme !== 'file') record.sc = entry.uri.scheme;
+        if (typeof entry.uri?.authority === 'string' && entry.uri.authority) record.au = entry.uri.authority;
+        serialized[uriStr] = record;
       }
       const payload = JSON.stringify({ version: CACHE_SCHEMA_VERSION, files: serialized });
-      if (Buffer.byteLength(payload, 'utf8') > MAX_CACHE_BYTES) return;
+      const compressed = await gzipAsync(Buffer.from(payload, 'utf8'), { level: 6 });
+      if (compressed.length > MAX_CACHE_BYTES) return;
       const cacheUri = vscode.Uri.joinPath(storageUri, CACHE_FILE);
-      await vscode.workspace.fs.writeFile(cacheUri, Buffer.from(payload, 'utf8'));
+      await vscode.workspace.fs.writeFile(cacheUri, compressed);
+      if (migratedFromLegacy) {
+        migratedFromLegacy = false;
+        if (typeof vscode.workspace.fs.delete === 'function') {
+          const legacyUri = vscode.Uri.joinPath(storageUri, LEGACY_CACHE_FILE);
+          await vscode.workspace.fs.delete(legacyUri, { useTrash: false }).catch(() => {});
+        }
+      }
     } catch {
       // Ignore cache write errors.
     }
   }
 
-  async function loadCache() {
-    if (!storageUri || typeof vscode.workspace.fs?.readFile !== 'function') return {};
-    try {
-      const cacheUri = vscode.Uri.joinPath(storageUri, CACHE_FILE);
-      const raw = await vscode.workspace.fs.readFile(cacheUri);
-      const data = JSON.parse(Buffer.from(raw).toString('utf8'));
-      return data && data.version === CACHE_SCHEMA_VERSION && data.files && typeof data.files === 'object' ? data.files : {};
-    } catch {
-      return {};
-    }
+  async function decodeCacheBuffer(raw) {
+    const buf = Buffer.from(raw);
+    const isGzip = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+    const text = isGzip ? (await gunzipAsync(buf)).toString('utf8') : buf.toString('utf8');
+    return JSON.parse(text);
   }
 
-  async function parseOneUri(uri, cachedMap) {
+  async function loadCache() {
+    if (!storageUri || typeof vscode.workspace.fs?.readFile !== 'function') {
+      return { files: {}, fromLegacy: false };
+    }
+    const candidates = [
+      { file: CACHE_FILE, schema: CACHE_SCHEMA_VERSION, fromLegacy: false },
+      { file: LEGACY_CACHE_FILE, schema: LEGACY_CACHE_SCHEMA_VERSION, fromLegacy: true }
+    ];
+    for (const cand of candidates) {
+      try {
+        const cacheUri = vscode.Uri.joinPath(storageUri, cand.file);
+        const raw = await vscode.workspace.fs.readFile(cacheUri);
+        const data = await decodeCacheBuffer(raw);
+        if (!data || data.version !== cand.schema || !data.files || typeof data.files !== 'object') continue;
+        const normalized = Object.create(null);
+        for (const [uriStr, item] of Object.entries(data.files)) {
+          if (!item || typeof item !== 'object') continue;
+          const parsed = unpackParsed(item.parsed);
+          if (!parsed) continue;
+          const restoredUri = restoreCachedUri(vscode, uriStr, item);
+          if (!restoredUri) continue;
+          normalized[uriStr] = {
+            uri: restoredUri,
+            mtime: item.mtime,
+            size: item.size,
+            parsed
+          };
+        }
+        return { files: normalized, fromLegacy: cand.fromLegacy };
+      } catch {
+        // Try next cache format or start fresh.
+      }
+    }
+    return { files: {}, fromLegacy: false };
+  }
+
+  async function parseOneUri(uri, cachedMap, trackMutation = null) {
     const uriStr = uri.toString();
     try {
       const stat = await vscode.workspace.fs.stat(uri);
+      if (trackMutation?.has(uriStr)) return;
       if (!stat || stat.size > MAX_INDEX_FILE_BYTES) {
         files.delete(uriStr);
         return;
@@ -827,10 +991,47 @@ function createWorkspaceIndexer(vscode, options = {}) {
       }
       const openDoc = vscode.workspace.textDocuments?.find(d => d.uri.toString() === uriStr);
       const text = openDoc ? openDoc.getText() : Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8');
+      if (trackMutation?.has(uriStr)) return;
       const parsed = parseSource(text, safeRelPath(uri));
       files.set(uriStr, { uri, mtime: stat.mtime, size: stat.size, parsed });
     } catch {
-      files.delete(uriStr);
+      if (!trackMutation?.has(uriStr)) files.delete(uriStr);
+    }
+  }
+
+  async function syncOneCachedUri(uri, trackMutation) {
+    const uriStr = uri.toString();
+    if (trackMutation.has(uriStr)) return false;
+    try {
+      const stat = await vscode.workspace.fs.stat(uri);
+      if (disposed || trackMutation.has(uriStr)) return false;
+      if (!stat || stat.size > MAX_INDEX_FILE_BYTES) {
+        if (files.delete(uriStr)) {
+          removeFileFromMaps(uriStr);
+          return true;
+        }
+        return false;
+      }
+      const existing = files.get(uriStr);
+      if (existing && existing.mtime === stat.mtime && existing.size === stat.size) {
+        existing.uri = uri;
+        return false;
+      }
+      const openDoc = vscode.workspace.textDocuments?.find(d => d.uri.toString() === uriStr);
+      const text = openDoc ? openDoc.getText() : Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8');
+      if (disposed || trackMutation.has(uriStr)) return false;
+      const parsed = parseSource(text, safeRelPath(uri));
+      const entry = { uri, mtime: stat.mtime, size: stat.size, parsed };
+      removeFileFromMaps(uriStr);
+      files.set(uriStr, entry);
+      indexFileIntoMaps(uriStr, entry);
+      return true;
+    } catch {
+      if (!trackMutation.has(uriStr) && files.delete(uriStr)) {
+        removeFileFromMaps(uriStr);
+        return true;
+      }
+      return false;
     }
   }
 
@@ -841,20 +1042,68 @@ function createWorkspaceIndexer(vscode, options = {}) {
       return;
     }
     running = true;
+    const trackMutation = new Set();
+    mutatedDuringRun = trackMutation;
     try {
+      // Warm-start directly from persisted cache when not forcing a full rebuild.
+      if (!forceRebuild) {
+        const loaded = await loadCache();
+        if (disposed) return;
+        const cachedEntries = Object.entries(loaded.files);
+        if (cachedEntries.length > 0) {
+          if (loaded.fromLegacy) migratedFromLegacy = true;
+          for (const [uriStr, entry] of cachedEntries) {
+            if (!trackMutation.has(uriStr) && !files.has(uriStr)) {
+              files.set(uriStr, entry);
+            }
+          }
+          rebuildInvertedMaps();
+          emitStatus({ state: 'ready', indexed: files.size, total: files.size });
+          onDidUpdate();
+
+          // Silent background incremental verification: zero UI flicker, zero rewrite when unchanged.
+          const uris = await vscode.workspace.findFiles(INCLUDE_GLOB, EXCLUDE_GLOB, MAX_INDEX_FILES);
+          if (disposed) return;
+          let dirty = false;
+          const activeSet = new Set(uris.map(u => u.toString()));
+          for (const existing of [...files.keys()]) {
+            if (!activeSet.has(existing) && !trackMutation.has(existing)) {
+              files.delete(existing);
+              removeFileFromMaps(existing);
+              dirty = true;
+            }
+          }
+          for (let i = 0; i < uris.length && !disposed; i += BATCH_SIZE) {
+            const batch = uris.slice(i, i + BATCH_SIZE);
+            const changedList = await Promise.all(batch.map(uri => syncOneCachedUri(uri, trackMutation)));
+            if (changedList.some(Boolean)) dirty = true;
+            await new Promise(resolve => setTimeout(resolve, 0));
+          }
+          if (disposed) return;
+          if (dirty) {
+            version += 1;
+            emitStatus({ state: 'ready', indexed: files.size, total: files.size });
+            onDidUpdate();
+            void flushSave(false);
+          } else if (loaded.fromLegacy) {
+            void flushSave(false);
+          }
+          return;
+        }
+      }
+
       const uris = await vscode.workspace.findFiles(INCLUDE_GLOB, EXCLUDE_GLOB, MAX_INDEX_FILES);
       if (disposed) return;
       const total = uris.length;
       emitStatus({ state: 'indexing', indexed: 0, total });
-      const cachedMap = forceRebuild ? {} : await loadCache();
       if (forceRebuild) files.clear();
       const activeSet = new Set(uris.map(u => u.toString()));
       for (const existing of [...files.keys()]) {
-        if (!activeSet.has(existing)) files.delete(existing);
+        if (!activeSet.has(existing) && !trackMutation.has(existing)) files.delete(existing);
       }
       for (let i = 0; i < uris.length && !disposed; i += BATCH_SIZE) {
         const batch = uris.slice(i, i + BATCH_SIZE);
-        await Promise.all(batch.map(uri => parseOneUri(uri, cachedMap)));
+        await Promise.all(batch.map(uri => parseOneUri(uri, null, trackMutation)));
         emitStatus({ state: 'indexing', indexed: Math.min(total, i + batch.length), total });
         // Yield to UI/LSP between batches.
         await new Promise(resolve => setTimeout(resolve, 0));
@@ -863,10 +1112,11 @@ function createWorkspaceIndexer(vscode, options = {}) {
       rebuildInvertedMaps();
       emitStatus({ state: 'ready', indexed: files.size, total: files.size });
       onDidUpdate();
-      scheduleSave();
+      if (files.size > 0 || forceRebuild) void flushSave(false);
     } catch {
       emitStatus({ state: 'ready', indexed: files.size, total: files.size });
     } finally {
+      if (mutatedDuringRun === trackMutation) mutatedDuringRun = null;
       running = false;
       if (!disposed && pendingRebuild) {
         pendingRebuild = false;
@@ -881,6 +1131,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
   function updateDocument(document) {
     if (disposed || !document || !document.uri) return;
     const uriStr = document.uri.toString();
+    if (mutatedDuringRun) mutatedDuringRun.add(uriStr);
     const text = document.getText();
     const byteSize = Buffer.byteLength(text, 'utf8');
     if (byteSize > MAX_INDEX_FILE_BYTES) {
@@ -918,6 +1169,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
   async function updateUri(uri) {
     if (disposed || !uri) return;
     const uriStr = uri.toString();
+    if (mutatedDuringRun) mutatedDuringRun.add(uriStr);
     removeFileFromMaps(uriStr);
     await parseOneUri(uri, null);
     if (disposed) return;
@@ -932,6 +1184,7 @@ function createWorkspaceIndexer(vscode, options = {}) {
   function removeUri(uri) {
     if (disposed || !uri) return;
     const uriStr = uri.toString();
+    if (mutatedDuringRun) mutatedDuringRun.add(uriStr);
     if (files.delete(uriStr)) {
       removeFileFromMaps(uriStr);
       version += 1;
@@ -1201,10 +1454,11 @@ function createWorkspaceIndexer(vscode, options = {}) {
       saveTimer = undefined;
       if (savePending) {
         savePending = false;
-        void persistCache(true);
+        return enqueuePersist(true);
       }
+      return persistChain;
     }
   };
 }
 
-module.exports = { createWorkspaceIndexer, parseSource, sanitizeSource };
+module.exports = { createWorkspaceIndexer, parseSource, sanitizeSource, packParsed, unpackParsed };

@@ -2,9 +2,10 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const zlib = require('node:zlib');
 const { createModel, createQueryRunner, locationOf, isSelectedSymbol, isDeclarationPreview, normalizeUriKey, computeBlockCommentState } = require('../src/model');
 const { createRefresh } = require('../src/refresh');
-const { activate, caretRequest, clampFontSize, createAutoOpener, createProvider, detectLocale } = require('../src/extension');
+const { activate, deactivate, caretRequest, clampFontSize, createAutoOpener, createProvider, detectLocale, normalizeGroupFilter } = require('../src/extension');
 const { createWorkspaceIndexer, parseSource } = require('../src/indexer');
 
 function uri(path, scheme = 'file') { return { scheme, path, toString: () => scheme + ':' + path }; }
@@ -1254,7 +1255,15 @@ test('incremental indexer updates maps per file, deduplicates lineSnippets, and 
           throw new Error('cache miss');
         },
         createDirectory: async () => {},
-        writeFile: async (_u, data) => { writtenCache = JSON.parse(Buffer.from(data).toString('utf8')); }
+        writeFile: async (u, data) => {
+          const buf = Buffer.from(data);
+          const isGz = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+          writtenCache = {
+            path: u.path,
+            isGz,
+            data: JSON.parse((isGz ? zlib.gunzipSync(buf) : buf).toString('utf8'))
+          };
+        }
       }
     },
     Uri: { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) }
@@ -1291,11 +1300,11 @@ test('incremental indexer updates maps per file, deduplicates lineSnippets, and 
   await tick(10);
   indexer.removeUri(c);
   assert.equal(indexer.lookupRelations(request(c, 'target_sym', 'c')), null);
-  indexer.dispose();
-  await tick(30);
-  assert.ok(writtenCache && writtenCache.version === 2);
-  assert.equal(writtenCache.files[a.toString()].mtime, 777777);
-  assert.equal(writtenCache.files[a.toString()].size, Buffer.byteLength(linesA.join('\n'), 'utf8'));
+  await indexer.dispose();
+  assert.ok(writtenCache && writtenCache.isGz && writtenCache.path.endsWith('/symbol-index-v3.json.gz'));
+  assert.equal(writtenCache.data.version, 3);
+  assert.equal(writtenCache.data.files[a.toString()].mtime, 777777);
+  assert.equal(writtenCache.data.files[a.toString()].size, Buffer.byteLength(linesA.join('\n'), 'utf8'));
 });
 
 test('non-C/C++ edits do not invalidate model cache and same-named static functions stay isolated by path', async () => {
@@ -2278,4 +2287,287 @@ test('context supplements missing function definitions from pre-index, isolates 
   slowWait.resolve({ mtime: 1, size: 22 });
   slowIndexer.dispose();
   indexer.dispose();
+});
+
+test('indexer warm-starts from gzip cache without indexing flicker, skips rewrite when unchanged, syncs external edits, and migrates legacy v2 cache', async () => {
+  const fileA = uri('/root/mod_a.c');
+  const fileB = uri('/root/mod_b.c');
+  const fileD = uri('/root/mod_d.c');
+  const cacheDir = uri('/cache');
+  const disk = new Map();
+  const fsState = new Map([
+    [fileA.toString(), { text: 'void helper_v1(void) {}\nvoid run_a(void) { helper_v1(); }\n', mtime: 100 }],
+    [fileB.toString(), { text: 'void keep_b(void) {}\nvoid run_b(void) { keep_b(); }\n', mtime: 200 }]
+  ]);
+
+  let findGate = null;
+  let workspaceUris = [fileA, fileB];
+  let sourceReads = [];
+  let cacheWrites = [];
+  let cacheDeletes = [];
+
+  const makeVs = () => ({
+    workspace: {
+      textDocuments: [],
+      findFiles: async () => {
+        if (findGate) await findGate.promise;
+        return workspaceUris;
+      },
+      asRelativePath: u => u.path.replace(/^\/root\//, ''),
+      fs: {
+        stat: async u => {
+          const rec = fsState.get(u.toString());
+          if (!rec) throw new Error('ENOENT');
+          return { mtime: rec.mtime, size: Buffer.byteLength(rec.text, 'utf8') };
+        },
+        readFile: async u => {
+          if (disk.has(u.toString())) return disk.get(u.toString());
+          const rec = fsState.get(u.toString());
+          if (!rec) throw new Error('ENOENT');
+          sourceReads.push(u.path);
+          return Buffer.from(rec.text, 'utf8');
+        },
+        createDirectory: async () => {},
+        writeFile: async (u, data) => {
+          const buf = Buffer.from(data);
+          disk.set(u.toString(), buf);
+          cacheWrites.push({ path: u.path, bytes: buf.length });
+        },
+        delete: async u => {
+          disk.delete(u.toString());
+          cacheDeletes.push(u.path);
+        }
+      }
+    },
+    Uri: { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) }
+  });
+
+  // 1. Cold start builds index and immediately persists compressed v3 cache.
+  const idx1 = createWorkspaceIndexer(makeVs(), { storageUri: cacheDir });
+  idx1.start();
+  await until(() => idx1.getStatus().state === 'ready' && cacheWrites.length >= 1, 'cold start persisted v3 cache');
+  await idx1.dispose();
+  assert.equal(cacheWrites.at(-1).path, '/cache/symbol-index-v3.json.gz');
+
+  // 2. Restart with unchanged workspace: warm-starts immediately before findFiles resolves,
+  // never flashes 'indexing', never re-reads source files, and never rewrites cache.
+  sourceReads = [];
+  cacheWrites = [];
+  findGate = deferred();
+  const statuses2 = [];
+  const idx2 = createWorkspaceIndexer(makeVs(), {
+    storageUri: cacheDir,
+    onStatus: st => statuses2.push({ ...st })
+  });
+  idx2.start();
+  await until(() => idx2.getStatus().state === 'ready', 'warm start should reach ready before findFiles resolves');
+  assert.equal(idx2.getStatus().indexed, 2);
+  assert.ok(idx2.lookupRelations(request(fileA, 'helper_v1', 'c')));
+  assert(!statuses2.some(st => st.state === 'indexing'), 'warm start must not flash indexing progress');
+
+  findGate.resolve();
+  findGate = null;
+  await tick(30);
+  assert.deepEqual(sourceReads, [], 'unchanged files must not be re-read from disk');
+  assert.deepEqual(cacheWrites, [], 'unchanged workspace must not rewrite cache');
+  await idx2.dispose();
+
+  // 3. Restart after external changes: mod_a modified, mod_b deleted, mod_d added.
+  // Only mod_a and mod_d are read; cache updates once without flashing indexing.
+  fsState.set(fileA.toString(), { text: 'void helper_v2(void) {}\nvoid run_a(void) { helper_v2(); }\n', mtime: 150 });
+  fsState.delete(fileB.toString());
+  fsState.set(fileD.toString(), { text: 'void added_d(void) {}\nvoid run_d(void) { added_d(); }\n', mtime: 300 });
+  workspaceUris = [fileA, fileD];
+  sourceReads = [];
+  cacheWrites = [];
+  const statuses3 = [];
+  const idx3 = createWorkspaceIndexer(makeVs(), {
+    storageUri: cacheDir,
+    onStatus: st => statuses3.push({ ...st })
+  });
+  idx3.start();
+  await until(() => idx3.lookupRelations(request(fileA, 'helper_v2', 'c')) && cacheWrites.length >= 1, 'external edits synced');
+  assert(!statuses3.some(st => st.state === 'indexing'), 'silent sync must not flash indexing progress');
+  assert.equal(idx3.lookupRelations(request(fileA, 'helper_v1', 'c')), null);
+  assert.equal(idx3.lookupRelations(request(fileB, 'keep_b', 'c')), null);
+  assert.ok(idx3.lookupRelations(request(fileD, 'added_d', 'c')));
+  assert.deepEqual(sourceReads.sort(), ['/root/mod_a.c', '/root/mod_d.c']);
+  await idx3.dispose();
+
+  // 4. Legacy v2 JSON cache migrates seamlessly to v3 gzip and removes old v2 file.
+  disk.clear();
+  cacheWrites = [];
+  cacheDeletes = [];
+  sourceReads = [];
+  const legacyText = fsState.get(fileA.toString()).text;
+  const legacyPayload = JSON.stringify({
+    version: 2,
+    files: {
+      [fileA.toString()]: {
+        mtime: 150,
+        size: Buffer.byteLength(legacyText, 'utf8'),
+        parsed: parseSource(legacyText, 'mod_a.c')
+      }
+    }
+  });
+  disk.set(uri('/cache/symbol-index-v2.json').toString(), Buffer.from(legacyPayload, 'utf8'));
+  workspaceUris = [fileA];
+  const idx4 = createWorkspaceIndexer(makeVs(), { storageUri: cacheDir });
+  idx4.start();
+  await until(() => cacheWrites.some(w => w.path === '/cache/symbol-index-v3.json.gz'), 'legacy v2 migrated to v3');
+  assert.deepEqual(sourceReads, [], 'legacy cache hit must not re-parse unchanged file');
+  assert(cacheDeletes.includes('/cache/symbol-index-v2.json'));
+  assert.ok(idx4.lookupRelations(request(fileA, 'helper_v2', 'c')));
+  await idx4.dispose();
+});
+
+test('relation group filter persists across restarts via globalState and falls back temporarily without losing preference', async () => {
+  assert.equal(normalizeGroupFilter('incoming'), 'incoming');
+  assert.equal(normalizeGroupFilter('invalid'), 'all');
+
+  // 1. Extension host persists groupFilter in globalState and restores it on restart.
+  const store = new Map();
+  const globalState = {
+    get: (k, def) => (store.has(k) ? store.get(k) : def),
+    update: async (k, v) => { store.set(k, v); }
+  };
+  const runHostSession = async () => {
+    const sent = [];
+    const inbound = emitter(), visible = emitter(), dispose = emitter();
+    const vs = host({}, []);
+    vs.Uri = { joinPath: (base, ...s) => uri(base.path + '/' + s.join('/')) };
+    vs.workspace.onDidChangeTextDocument = () => ({ dispose() {} });
+    vs.workspace.onDidCloseTextDocument = () => ({ dispose() {} });
+    vs.window = {
+      activeTextEditor: undefined,
+      onDidChangeTextEditorSelection: () => ({ dispose() {} }),
+      onDidChangeActiveTextEditor: () => ({ dispose() {} })
+    };
+    const view = {
+      visible: true,
+      onDidChangeVisibility: visible.on,
+      onDidDispose: dispose.on,
+      webview: { onDidReceiveMessage: inbound.on, asWebviewUri: u => u.path, cspSource: 'csp', postMessage: async m => sent.push(m) }
+    };
+    createProvider(vs, uri('/ext'), { context: async () => ({ items: [] }), relations: async () => ({ groups: {} }) },
+      undefined, undefined, globalState).resolveWebviewView(view);
+    await inbound.fire({ type: 'ready' });
+    return { sent, inbound, dispose };
+  };
+
+  const s1 = await runHostSession();
+  assert.deepEqual(s1.sent.find(m => m.type === 'groupFilter'), { type: 'groupFilter', groupFilter: 'all' });
+  await s1.inbound.fire({ type: 'setGroupFilter', groupFilter: 'incoming' });
+  await s1.inbound.fire({ type: 'setGroupFilter', groupFilter: '__proto__' });
+  await s1.dispose.fire();
+
+  // Simulated VS Code restart with fresh provider reading same globalState.
+  const s2 = await runHostSession();
+  assert.deepEqual(s2.sent.find(m => m.type === 'groupFilter'), { type: 'groupFilter', groupFilter: 'incoming' });
+  await s2.dispose.fire();
+  await deactivate();
+
+  // 2. Webview panel restores groupFilter from host message, keeps it across symbol switches,
+  // and temporarily falls back to All on symbols without that category without overwriting preference.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const makeEl = (tag, id = '') => {
+    const ls = new Map(), attrs = new Map();
+    const el = {
+      nodeType: 1, tagName: tag, id, _className: '', children: [], parentElement: null,
+      style: { setProperty() {} }, textContent: '', title: '', disabled: false, clientWidth: 640, clientHeight: 400,
+      scrollTop: 0, scrollLeft: 0, value: '',
+      get className() { return this._className; }, set className(v) { this._className = String(v || ''); },
+      classList: {
+        add() {}, remove() {}, toggle() {},
+        contains: n => String(el._className).split(/\s+/).includes(n)
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'class') el._className = String(v); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      append(...nodes) { for (const ch of nodes) if (ch && typeof ch === 'object') { ch.parentElement = this; this.children.push(ch); } },
+      replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+      closest: () => null,
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = node => { for (const ch of node.children) { if (sel.startsWith('.') && ch.classList?.contains(sel.slice(1))) out.push(ch); walk(ch); } };
+        walk(this);
+        return out;
+      },
+      addEventListener(t, fn) { if (!ls.has(t)) ls.set(t, []); ls.get(t).push(fn); },
+      dispatchEvent(ev) { for (const fn of (ls.get(ev.type) || [])) fn.call(this, { button: 0, ...ev, preventDefault() {}, stopPropagation() {} }); }
+    };
+    return el;
+  };
+  const ids = ['splitter', 'context', 'relation', 'index-status', 'back', 'forward', 'pin',
+    'depth-1', 'depth-2', 'font-dec', 'font-reset', 'font-inc', 'rel-filter', 'refresh'];
+  const byId = new Map(ids.map(id => [id, makeEl(id === 'rel-filter' ? 'input' : 'div', id)]));
+  const wLs = new Map();
+  const posted = [];
+  let webviewState = {};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'media', 'panel.js'), 'utf8'), {
+    document: {
+      documentElement: { dataset: { locale: 'en' }, style: { setProperty() {} } },
+      querySelector: () => makeEl('main'),
+      getElementById: id => byId.get(id) || null,
+      createElement: t => makeEl(t),
+      createElementNS: (_ns, t) => makeEl(t),
+      createTextNode: t => ({ nodeType: 3, textContent: String(t) })
+    },
+    window: { addEventListener: (t, fn) => { if (!wLs.has(t)) wLs.set(t, []); wLs.get(t).push(fn); }, getSelection: () => ({ removeAllRanges() {} }) },
+    acquireVsCodeApi: () => ({
+      getState: () => webviewState,
+      setState: next => { webviewState = next; },
+      postMessage: msg => posted.push(JSON.parse(JSON.stringify(msg)))
+    }),
+    requestAnimationFrame: () => 0, ResizeObserver: undefined, setTimeout, clearTimeout, console
+  }, { filename: 'media/panel.js' });
+
+  const onMsg = wLs.get('message')[0];
+  const makeSnap = (rev, symId, sym, { incoming = true, outgoing = true, references = false } = {}) => ({
+    data: {
+      type: 'snapshot', revision: rev, symbolId: symId, status: 'ready', symbol: sym, depth: 1,
+      context: { items: [] },
+      relations: {
+        name: sym, depth: 1,
+        groups: {
+          incoming: { state: 'ok', items: incoming ? [{ id: 'incoming:0', name: 'caller_' + sym, path: 'a.c', line: 1, navigable: true }] : [] },
+          outgoing: { state: 'ok', items: outgoing ? [{ id: 'outgoing:0', name: 'callee_' + sym, path: 'a.c', line: 2, navigable: true }] : [] },
+          references: { state: 'ok', items: references ? [{ id: 'references:0', name: '', path: 'a.c', line: 3, snippet: sym + ';', navigable: true }] : [] },
+          supertypes: { state: 'not-applicable', items: [] },
+          subtypes: { state: 'not-applicable', items: [] }
+        }
+      }
+    }
+  });
+
+  // Host restores 'incoming' on restart.
+  onMsg({ data: { type: 'groupFilter', groupFilter: 'incoming' } });
+  onMsg(makeSnap(1, 's1', 'fnA'));
+  const relEl = byId.get('relation');
+  assert.equal(relEl.querySelectorAll('.graph-card').length, 1);
+  assert(relEl.querySelectorAll('.title').some(t => t.textContent === 'caller_fnA'));
+  assert.equal(relEl.querySelectorAll('.group-chip')[1].getAttribute('aria-pressed'), 'true');
+
+  // Switch to another function -> preference 'incoming' stays active.
+  onMsg(makeSnap(2, 's2', 'fnB'));
+  assert.equal(relEl.querySelectorAll('.graph-card').length, 1);
+  assert(relEl.querySelectorAll('.title').some(t => t.textContent === 'caller_fnB'));
+
+  // Switch to symbol with no incoming callers -> temporarily displays all available categories, without overwriting host preference.
+  posted.length = 0;
+  onMsg(makeSnap(3, 's3', 'main', { incoming: false, outgoing: true, references: true }));
+  assert.equal(relEl.querySelectorAll('.graph-card').length, 2);
+  assert.equal(relEl.querySelectorAll('.group-chip')[0].getAttribute('aria-pressed'), 'true');
+  assert.equal(posted.filter(m => m.type === 'setGroupFilter').length, 0);
+
+  // Move back to a function with callers -> 'incoming' automatically resumes!
+  onMsg(makeSnap(4, 's4', 'fnC'));
+  assert.equal(relEl.querySelectorAll('.graph-card').length, 1);
+  assert(relEl.querySelectorAll('.title').some(t => t.textContent === 'caller_fnC'));
+
+  // Explicitly clicking 'All' updates preference and notifies host.
+  relEl.querySelectorAll('.group-chip')[0].dispatchEvent({ type: 'click', button: 0 });
+  assert.deepEqual(posted.at(-1), { type: 'setGroupFilter', groupFilter: 'all' });
+  assert.equal(relEl.querySelectorAll('.graph-card').length, 2);
 });
