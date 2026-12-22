@@ -106,7 +106,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/*.test.js",
+    "test": "node --test test/model.test.js",
     "check": "node --check src/extension.js && node --check src/model.js && node --check src/refresh.js && node --check src/indexer.js && node --check media/panel.js && node --check scripts/pack-vsix.mjs && node --check test/model.test.js && node --check test/vscode-smoke.cjs && node --check test/acceptance/acceptance.cjs && node --check test/acceptance/webview-acceptance.cjs",
     "pack": "node scripts/pack-vsix.mjs"
   }

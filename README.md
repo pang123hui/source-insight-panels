@@ -103,7 +103,7 @@ code --install-extension dist/source-insight-panels-1.1.3.vsix --force
 ## Verification
 
 - `npm run check` — Syntax verification across all source, media, and packaging scripts
-- `npm test` — 42 unit & integration tests using mocked VS Code hosts (`node --test test/*.test.js`)
+- `npm test` — 42 unit & integration tests using mocked VS Code hosts (`node --test test/model.test.js`)
 - `test/run-vscode-smoke.ps1` — Launches an isolated VS Code Extension Development Host with synthetic fixtures
 - `test/acceptance/run.ps1` — Runs end-to-end verification against `clangd` in an isolated VS Code profile
 

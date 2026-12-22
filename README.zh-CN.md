@@ -104,7 +104,7 @@ code --install-extension dist/source-insight-panels-1.1.3.vsix --force
 ## 验证
 
 - `npm run check`：源码、前端脚本与打包工具语法检查
-- `npm test`：运行 42 项单元测试与集成测试（`node --test test/*.test.js`）
+- `npm test`：运行 42 项单元测试与集成测试（`node --test test/model.test.js`）
 - `test/run-vscode-smoke.ps1`：在隔离配置中启动实际 VS Code 扩展宿主进行冒烟验收
 - `test/acceptance/run.ps1`：使用真实 `clangd` 验证端到端语言服务与 UI 行为
 
